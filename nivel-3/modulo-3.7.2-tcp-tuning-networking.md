@@ -428,8 +428,8 @@ wireshark analysis:
 ```java
 // Em todos os clientes HTTP internos:
 socket.setTcpNoDelay(true);
-// Ou via sistema:
-// sudo sysctl -w net.ipv4.tcp_no_delay=1
+// Nota: não existe sysctl para ativar TCP_NODELAY globalmente —
+// deve ser configurado por socket na aplicação (ou via Netty childOption).
 ```
 
 **Resultado:** P99 caiu de 42ms para 2ms. Sem mudança de código de negócio.

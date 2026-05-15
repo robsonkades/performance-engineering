@@ -455,8 +455,10 @@ public class LatencyProfiler {
     // Salvar para análise offline
     public void saveToFile(String filename) throws Exception {
         flushSamples();
+        java.nio.ByteBuffer encodedBuffer = java.nio.ByteBuffer.allocate(1024 * 1024);
+        int bytesEncoded = histogram.encodeIntoCompressedByteBuffer(encodedBuffer);
         try (java.io.FileOutputStream fos = new java.io.FileOutputStream(filename)) {
-            histogram.encodeIntoCompressedByteBuffer(java.nio.ByteBuffer.allocate(1024 * 1024));
+            fos.write(encodedBuffer.array(), 0, bytesEncoded);
         }
     }
 }

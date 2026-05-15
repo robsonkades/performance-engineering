@@ -52,11 +52,11 @@ FERRAMENTAS:
 #   @ 0x00007f1234567890 [0x00007f1234560000+0x7890]
 #
 # ← LEIA ISSO PRIMEIRO: qual frame causou o crash?
-# J = JIT compiled Java (C2)
-# j = JIT compiled Java (C1)
+# J = JIT compiled Java (C1 ou C2; o tier aparece na mesma linha: "J 1234 C2 ...")
+# j = interpretado (bytecode interpreter — não JIT)
 # V = JVM internal (bug da JVM!)
+# v = stub gerado pela JVM
 # C = native code (JNI bug)
-# [B = JVM bootstrap
 
 # SEÇÃO: Thread State
 Current thread (0x00007f...) is JavaThread "worker-3" [_thread_in_Java, ...]

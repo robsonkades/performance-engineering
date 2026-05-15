@@ -944,7 +944,7 @@ try (var scope = new StructuredTaskScope.ShutdownOnSuccess<String>()) {
 // ThreadLocal: mutable, herança acidental, vaza entre tasks reusadas
 private static final ThreadLocal<User> CURRENT_USER = new ThreadLocal<>();
 
-// ScopedValue (JDK 21 preview, JDK 25+ API stable):
+// ScopedValue (JDK 21 preview, JDK 23+ stable — JEP 481):
 private static final ScopedValue<User> CURRENT_USER = ScopedValue.newInstance();
 
 // Uso: binding léxico explícito — só existe dentro do bloco

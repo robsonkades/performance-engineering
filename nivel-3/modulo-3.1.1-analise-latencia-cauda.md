@@ -9,7 +9,7 @@
 
 P99 é o novo P50. Em sistemas distribuídos com fan-out (uma request do usuário dispara N chamadas paralelas a serviços downstream), a experiência do usuário é governada pelo **máximo** das N latências individuais — não pela média. Com fan-out de 10 serviços, mesmo que cada serviço tenha P99 = 50ms, a probabilidade de que **ao menos um** exceda 50ms é `1 - (0.99)^10 = 9.6%`. Sua P99 efetiva é, matematicamente, a P90 de cada serviço.
 
-Jeff Dean (Google) documentou esse fenômeno em "Tail at Scale" (2013): em sistemas de centena de serviços, 0.01% de lentidão num nó downstream afeta 63% das requisições do usuário em fan-out de 100. Este módulo ensina a medir, modelar e atacar a cauda.
+Jeff Dean (Google) documentou esse fenômeno em "Tail at Scale" (2013): em sistemas de centena de serviços, 1% de lentidão num nó downstream (P99 = 99%) afeta 63% das requisições do usuário em fan-out de 100 — pois 1-(0.99)^100 ≈ 63%. Este módulo ensina a medir, modelar e atacar a cauda.
 
 ---
 
@@ -168,25 +168,23 @@ for i, (mean, var, weight) in enumerate(zip(
 #### Hedging (request duplication)
 
 ```java
-// Enviar request para 2 instâncias; usar a resposta mais rápida
-// Custo: 2× carga no backend, mas elimina cauda de uma instância
+// Hedging: dispara segundo request apenas se o primeiro não respondeu em P90
+// Custo: ~10% de requests extras (os 10% que excedem P90 disparam o hedge)
 CompletableFuture<Response> primary = callService(request);
-CompletableFuture<Response> hedge = callService(request);  // após delay
-
-// Dispare o hedge apenas se o primary não respondeu em P90:
 ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
 
 CompletableFuture<Response> result = new CompletableFuture<>();
 primary.thenAccept(result::complete);
 
+// Dispare o hedge APENAS se o primary não respondeu em P90:
 scheduler.schedule(() -> {
     if (!result.isDone()) {
-        hedge.thenAccept(result::complete);
+        callService(request).thenAccept(result::complete);  // envia agora, condicionalmente
     }
 }, p90DelayMs, TimeUnit.MILLISECONDS);
 ```
 
-**Custo de hedging:** se P90 = 20ms e P99 = 100ms, requests lentos (1%) ficam com hedge ativo por ~80ms. Overhead de carga ≈ 1% × 2 requisições = 2% extra de carga no backend — razoável para eliminar P99.
+**Custo de hedging:** se P90 = 20ms, então 10% das requests excedem P90 e disparam o hedge — overhead de carga ≈ 10% de requests extras ao backend. Para hedge mais tardio (P99 = 100ms), apenas 1% dispara o hedge, reduzindo o overhead para ~1% extra. Hedge no P95-P99 é o ponto ideal: elimina a cauda extrema com custo baixo (1-5% overhead).
 
 #### Bounding: timeout agressivo + retry
 

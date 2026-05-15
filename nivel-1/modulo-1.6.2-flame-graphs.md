@@ -15,7 +15,7 @@ Você rodou async-profiler por 60 segundos. O resultado: 50.000 linhas de stack 
 
 Antes de flame graphs, performance engineers analisavam dados de profiling em tabelas de métodos ordenadas por tempo. Funciona para bottlenecks simples — o método mais lento no topo. Mas não responde: **por que** esse método é chamado? **Quem** o chama? **Qual** caminho de execução consome mais tempo?
 
-Flame graphs, criados por Brendan Gregg em 2011 enquanto investigava um problema de CPU no MySQL no LinkedIn, transformaram dados de profiling em uma visualização onde o bottleneck principal é literalmente o **retângulo mais largo** na imagem. Engineers treinados identificam bottlenecks em segundos em vez de horas — com contexto completo da call stack.
+Flame graphs, criados por Brendan Gregg em 2011 enquanto estava na Joyent investigando um problema de CPU no MySQL para um cliente, transformaram dados de profiling em uma visualização onde o bottleneck principal é literalmente o **retângulo mais largo** na imagem. Engineers treinados identificam bottlenecks em segundos em vez de horas — com contexto completo da call stack.
 
 ### Por que isso importa
 

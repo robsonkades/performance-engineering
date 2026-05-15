@@ -380,7 +380,7 @@ jcmd <pid> GC.class_histogram
 | `-XX:MaxGCPauseMillis` | 200ms | Pause target | Ajuste para seu SLO |
 | `-XX:G1NewSizePercent` | 5 | % mínimo do heap para Young | Se Young GCs muito frequentes |
 | `-XX:G1MaxNewSizePercent` | 60 | % máximo do heap para Young | Limitar se promoção excessiva |
-| `-XX:G1MixedGCLiveThresholdPercent` | 85 | Região é coletável se lixo > X% | Aumentar para coletar regiões mais cheias |
+| `-XX:G1MixedGCLiveThresholdPercent` | 85 | Região é coletável se dados vivos ≤ X% (lixo ≥ 100-X%) | Aumentar para coletar regiões com mais dados vivos |
 | `-XX:G1HeapWastePercent` | 5 | % de lixo tolerável sem Mixed GC | Aumentar para reduzir frequência de Mixed GC |
 | `-XX:G1MixedGCCountTarget` | 8 | Max de Mixed GCs antes de parar | Reduzir para coletar mais por Mixed GC |
 | `-XX:G1OldCSetRegionThresholdPercent` | 10 | % máximo de regiões Old por Mixed GC | Controla duração de Mixed GC |

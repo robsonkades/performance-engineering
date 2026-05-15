@@ -508,7 +508,7 @@ public class PanamaBenchmarkLab {
 
 **Problema:** Struct C com campo `double` depois de `int` → sem padding → misaligned access → crash ou dados corrompidos.
 
-**Solução:** Usar `MemoryLayout.paddingLayout()` para inserir padding explícito, ou `StructLayout.withoutPadding()` e adicionar manualmente baseado no comportamento do compilador C.
+**Solução:** Usar `MemoryLayout.paddingLayout(bits)` para inserir padding explícito entre os campos, calculando o alinhamento com base nas regras de ABI da plataforma (ex: `paddingLayout(32)` para 4 bytes de padding antes de `double` que vem após `int`).
 
 ---
 

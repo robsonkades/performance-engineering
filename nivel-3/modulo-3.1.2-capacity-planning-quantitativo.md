@@ -678,6 +678,6 @@ if __name__ == "__main__":
 
 4. N_max com κ=0.02: N_max = sqrt((1-σ)/κ) ≈ sqrt(0.98/0.02) ≈ 7. Isso significa que o throughput máximo ocorre em ~7 instâncias. Passar de 16 para 32 instâncias resulta em throughput **menor** — o overhead de coerência supera o ganho de adicionar workers. O sistema entra em "super-escalonamento reverso". Adicionar mais instâncias piora o throughput!
 
-5. Você tem 50% de utilização = pode crescer 2× antes de saturar. Com crescimento de 20%/mês: (1.20)^n = 2.0 → n = log(2)/log(1.20) = 0.693/0.182 ≈ 3.8 meses. Em aproximadamente 4 meses você atinge a saturação. Na prática, com safety margin de 70% de utilização máxima, satura em menos: (1.20)^n = 2.0/0.70 ≈ 2.86 → n ≈ 3.2 meses.
+5. Você tem 50% de utilização = pode crescer 2× antes de saturar. Com crescimento de 20%/mês: (1.20)^n = 2.0 → n = log(2)/log(1.20) = 0.693/0.182 ≈ 3.8 meses. Em aproximadamente 4 meses você atinge a saturação. Na prática, com safety margin de 70% de utilização máxima (provisione antes de atingir 70%), o gatilho é em 70% do máximo — não 100%: (1.20)^n = 70%/50% = 1.40 → n = log(1.40)/log(1.20) = 0.336/0.182 ≈ 1.85 meses (~2 meses). Com a margem de segurança, a janela para agir é muito menor — praticamente imediata.
 
 </details>

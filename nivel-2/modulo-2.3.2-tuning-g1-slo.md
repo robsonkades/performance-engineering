@@ -266,9 +266,9 @@ if __name__ == '__main__':
 
 **Tamanho máximo do Young Gen:**
 ```
-max_young_size_mb = T_slo_ms / 1000 × C × 1024
+max_young_size_mb = T_slo_ms / 1000 × C
 # (T_slo em segundos × cópia em MB/s)
-# Exemplo: 50ms × 3000 MB/s = 150 MB de Young Gen
+# Exemplo: 50ms × 3000 MB/s = 0.05 × 3000 = 150 MB de Young Gen
 
 Em regiões (region_size=2MB): max_young_regions = 150 / 2 = 75 regiões
 → G1MaxNewSizePercent = 75 / total_regions × 100
@@ -660,8 +660,8 @@ Dado um serviço com SLO de p99 ≤ 50ms, taxa de alocação de 600 MB/s, taxa d
 max_young_size_mb = (T_slo - overhead_fixo) × copy_bandwidth / 1000
 = (30ms - 5ms) × 3000 MB/s / 1000 = 25 × 3 = 75 MB
 Em regiões de 4 MB: 75 / 4 ≈ 18 regiões de Young Gen máximo.
-GC overhead = 30ms / (400 MB/s / 75 MB × 1000ms + 30ms) = 30 / (5333 + 30) ≈ 0.56% (muito bom)
-Note: o intervalo entre GCs = 75 MB / 400 MB/s = 0.19s = 190ms → GCs a cada ~190ms.
+Intervalo entre GCs = 75 MB / 400 MB/s = 0.1875s = 187.5ms → GCs a cada ~190ms.
+GC overhead = 30ms / (187.5ms + 30ms) × 100 = 30 / 217.5 ≈ 13.8%
 
 **Q2:**
 (a) Regiões Old por Mixed GC = G1OldCSetRegionThresholdPercent × total_regions

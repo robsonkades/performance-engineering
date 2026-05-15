@@ -736,18 +736,26 @@ public class NearCacheProductService {
 }
 
 // Subscriber para invalidação cross-instância:
+// (@RedisMessageMapping não existe em Spring Data Redis — usar MessageListener)
 @Component
-public class CacheInvalidationListener {
+public class CacheInvalidationListener implements MessageListener {
     private final Cache<Long, ProductDto> localCache;
 
-    @RedisMessageMapping("cache:invalidation")
-    public void handleInvalidation(String message) {
-        if (message.startsWith("product:")) {
-            Long id = Long.parseLong(message.substring("product:".length()));
+    public CacheInvalidationListener(Cache<Long, ProductDto> localCache) {
+        this.localCache = localCache;
+    }
+
+    @Override
+    public void onMessage(Message message, byte[] pattern) {
+        String msg = new String(message.getBody());
+        if (msg.startsWith("product:")) {
+            Long id = Long.parseLong(msg.substring("product:".length()));
             localCache.invalidate(id);
         }
     }
 }
+// Registrar no RedisMessageListenerContainer:
+// container.addMessageListener(listener, new PatternTopic("cache:invalidation"));
 ```
 
 ### Análise comparativa
@@ -874,15 +882,17 @@ public class PriceUpdateService {
 }
 
 @Component
-class ProductCacheInvalidationSubscriber {
+class ProductCacheInvalidationSubscriber implements MessageListener {
     @Autowired Cache<Long, ProductDto> localCache;
 
-    @RedisMessageMapping("product:invalidation")
-    public void onInvalidation(String productIdStr) {
+    @Override
+    public void onMessage(Message message, byte[] pattern) {
+        String productIdStr = new String(message.getBody());
         localCache.invalidate(Long.valueOf(productIdStr));
         // L1 invalidado em < 1ms após receber o pub-sub
     }
 }
+// Registrar: container.addMessageListener(subscriber, new PatternTopic("product:invalidation"));
 ```
 
 **Impacto:** Após implementação: atualização de preço propagada para todas as instâncias em < 50ms (latência do Redis pub-sub). Zero incidentes de inconsistência de preço em produção nos 6 meses seguintes.

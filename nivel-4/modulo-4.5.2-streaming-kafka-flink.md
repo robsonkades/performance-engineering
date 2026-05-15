@@ -601,7 +601,7 @@ done
 
 ### 4. RocksDB sem cache dimensionado
 
-**Problema:** RocksDB com block cache padrão de 8MB para um state store de 10GB → >90% de leituras vão para disco → latência de processamento alta.
+**Problema:** RocksDB com block cache padrão de 50MB (default do Kafka Streams 3.x) para um state store de 10GB → >90% de leituras vão para disco → latência de processamento alta.
 
 **Solução:** `RocksDBConfigSetter` com block cache = ~10-20% do estado esperado.
 

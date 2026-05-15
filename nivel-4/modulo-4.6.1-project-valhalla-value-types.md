@@ -203,7 +203,7 @@ public class ValhallaBenchmark {
     
     Por que 5x mais rápido?
     - ClassicPoint array: 100k ponteiros → 100k deref → 100k L2/L3 cache misses
-    - ValuePoint array: dados contíguos → carregados em ~6250 cache lines de 64 bytes
+    - ValuePoint array: dados contíguos → carregados em ~25.000 cache lines de 64 bytes (100k × 16 bytes / 64)
     - Com hardware prefetching, praticamente zero cache misses
     
     Memória:

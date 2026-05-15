@@ -102,7 +102,8 @@ class OpenLoopSimulation extends Simulation {
         )
     ).protocols(httpProtocol)
     .assertions(
-        global.responseTime.percentile3.lt(200),  // P99 < 200ms
+        global.responseTime.percentile3.lt(200),  // P95 < 200ms (Gatling default: percentile3=P95)
+        global.responseTime.percentile4.lt(500),  // P99 < 500ms (Gatling default: percentile4=P99)
         global.failedRequests.percent.lt(1)         // < 1% erros
     )
 }

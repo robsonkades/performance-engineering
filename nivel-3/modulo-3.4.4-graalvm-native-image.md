@@ -331,7 +331,7 @@ native-image -H:ReflectionConfigurationFiles=reflect-config.json \
 
 # Comparar startup:
 time java NativeImageLab      # ~200-500ms JVM startup
-time ./nativeimageminglab      # <50ms native startup
+time ./nativeimagelab      # <50ms native startup
 ```
 
 ---
@@ -470,7 +470,7 @@ native-image --version
 **Exercícios:**
 1. Compile `NativeImageLab` sem `reflect-config.json` → observe a falha de reflection
 2. Adicione `reflect-config.json` e recompile → reflection funciona
-3. Compare startup: `time java NativeImageLab` vs `time ./nativeimageminglab`
+3. Compare startup: `time java NativeImageLab` vs `time ./nativeimagelab`
 4. Use o native-image-agent para gerar configs automaticamente:
    ```bash
    java -agentlib:native-image-agent=config-output-dir=config/ NativeImageLab

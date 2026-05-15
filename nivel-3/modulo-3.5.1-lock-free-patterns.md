@@ -528,7 +528,7 @@ requestCount.increment();  // vai para cell local da thread
 
 - **Maurice Herlihy — The Art of Multiprocessor Programming** (capítulos 10-11)
 - **LMAX Disruptor technical paper:** lmax-exchange.github.io/disruptor/disruptor.html
-- **Nitsan Wakart — Lock Free Queue** (blog.inlanefreight.io → série lock-free)
+- **Nitsan Wakart — Lock Free Queue** (psy-lob-saw.blogspot.com — série lock-free e JCTools)
 - **Doug Lea — JSR-166 source code** (java.util.concurrent — gold standard lock-free)
 - **JEP 193** — Variable Handles (VarHandle, memória ordering)
 

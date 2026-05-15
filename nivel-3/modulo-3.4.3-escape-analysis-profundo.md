@@ -444,7 +444,7 @@ Mudança simples → JIT conseguiu provar escape pattern melhor com record final
 
 - **Aleksey Shipilev — JVM Anatomy Quarks: Escape Analysis** (shipilev.net)
 - **OpenJDK source:** `src/hotspot/share/opto/escape.cpp`
-- **Cliff Click — Escape Analysis for Java** (original paper, PLDI 1999)
+- **Jong-Deok Choi et al. — Escape Analysis for Java** (OOPSLA 1999) — paper original; ver também Blanchet, "Escape Analysis for Object-Oriented Languages" (OOPSLA 1999)
 - **JEP 401/402** — Project Valhalla value types (evolução de EA)
 - **JVM Internals** — Nikita Salnikov-Tarnovski (blog: plumbr.io)
 

@@ -340,7 +340,7 @@ Serviço migrado para Virtual Threads (Módulo 2.5.3) tinha throughput pior do q
 
 Com 8 carriers e 1000 VTs tentando comprimir dados, todos os 8 carriers estavam pinados em código JNI ao mesmo tempo. As 992 VTs restantes não podiam executar. Throughput efetivo: pior que plataform threads.
 
-Fix: substituir biblioteca JNI por implementação Panama com `isTrivial()` para operações curtas. As VTs não são mais pinadas durante chamadas Panama de curta duração. Throughput com 1000 VTs superou 8 platform threads.
+Fix: substituir biblioteca JNI por implementação Panama (JEP 454). Todas as chamadas via Panama não pinам VTs — ao contrário de JNI. Adicionalmente, `isTrivial()` foi usado para as operações mais curtas para eliminar o overhead do safepoint check. Throughput com 1000 VTs superou 8 platform threads.
 
 ### "Panama eliminou 30% de latência em gateway de pagamentos"
 
@@ -560,7 +560,7 @@ public class PanamaLab {
 
 3. `isTrivial()` informa ao linker que a função nativa é "trivial": executa em menos de ~1 μs, não bloqueia, não chama nenhuma função Java de volta. Com essa opção, o linker gera código de transição sem safepoint check, reduzindo overhead de ~50 ns para ~5-10 ns. É seguro usar somente quando todas as condições se aplicam: a função é genuinamente rápida, sem bloqueio, sem callbacks. Usar incorretamente pode atrasar safepoints da JVM por tempo arbitrário.
 
-4. Virtual Threads são "desmontadas" (unmounted) do carrier thread quando bloqueiam em operações Java (I/O, locks Java). Mas durante código JNI, o carrier thread está ocupado em código nativo — a JVM não pode "salvar" o estado da VT e liberar o carrier, pois o código C pode ter ponteiros para a stack da JVM. Portanto, a VT fica "pinada" — o carrier permanece bloqueado enquanto o código JNI executa. Com Panama, a transição usa `MethodHandle` que o JIT pode inlinar e que a JVM trata de forma diferente: chamadas Panama com `isTrivial()` não pinам o carrier.
+4. Virtual Threads são "desmontadas" (unmounted) do carrier thread quando bloqueiam em operações Java (I/O, locks Java). Mas durante código JNI, o carrier thread está ocupado em código nativo — a JVM não pode "salvar" o estado da VT e liberar o carrier, pois o código C pode ter ponteiros para a stack da JVM. Portanto, a VT fica "pinada" — o carrier permanece bloqueado enquanto o código JNI executa. Com Panama, per JEP 454, **todas** as chamadas de função nativa via Foreign Function & Memory API evitam o pinning de VTs — não apenas as marcadas com `isTrivial()`. O `isTrivial()` serve apenas para remover o overhead do safepoint check (~50 ns → ~5-10 ns); a ausência de pinning é uma propriedade de toda chamada Panama, independente de opções.
 
 5. **Downcall**: Java chama código nativo — `Linker.downcallHandle()` cria um `MethodHandle` que, quando invocado, faz a transição para código C. É o equivalente Panama de `native` method em JNI. **Upcall**: código nativo chama código Java — `Linker.upcallStub()` cria um `MemorySegment` que pode ser passado para uma biblioteca C como ponteiro de função (callback). Quando a biblioteca C chama esse ponteiro, a JVM faz a transição de volta para Java e invoca o `MethodHandle` correspondente. É o equivalente Panama de implementar uma interface callback que é chamada por código C.
 

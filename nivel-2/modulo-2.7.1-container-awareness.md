@@ -122,7 +122,7 @@ Total de memória do processo Java (RSS):
   Heap (Xmx)
   + Metaspace (~100-300 MB em apps médios)  
   + Code Cache (~50-250 MB)
-  + Thread stacks (N_threads × 512 KB)
+  + Thread stacks (N_threads × 1 MB, padrão 64-bit)
   + Direct Buffers (NIO, Netty)
   + GC auxiliary data (Card Tables, RSets: ~1-3% de heap)
   + JVM internals (~50-100 MB overhead fixo)
@@ -328,9 +328,9 @@ Investigação com NMT (`-XX:NativeMemoryTracking=summary`):
 Java Heap:    2048 MB (Xmx)
 Metaspace:     280 MB (muitas classes dinâmicas geradas pelo framework)
 Code Cache:    245 MB (muitos métodos compilados)
-Thread:        180 MB (360 threads × 512 KB)
+Thread:        360 MB (360 threads × 1 MB, padrão 64-bit)
 Direct Memory: 380 MB (Netty direct buffers)
-Total RSS:    ~3.1 GB > 2 GB limit!
+Total RSS:    ~3.3 GB > 2 GB limit!
 ```
 
 Fix: `limits.memory: 4Gi`, `MaxRAMPercentage=60` (heap = 2.4 GB), configurar Netty com menor direct buffer.
@@ -425,8 +425,8 @@ java -XX:MaxRAMPercentage=70.0 \
 
 ## 10. Leitura Canônica
 
-- **JEP 223** — UseContainerSupport — JDK 10 (inicial) e melhorias subsequentes
-- **JEP 461** — cgroups v2 full support — JDK 15
+- **JDK-8146115** — UseContainerSupport — JDK 10 (inicial), default ON no JDK 11
+- **JDK-8230305** — cgroups v2 full support — JDK 15
 - **Kubernetes docs** — "Resource Management for Pods and Containers"
 - **Red Hat** — "Java inside Docker" series — análise detalhada de ergonomias por JDK version
 - **`java -XshowSettings:all`** — veja todas as configurações que a JVM detectou

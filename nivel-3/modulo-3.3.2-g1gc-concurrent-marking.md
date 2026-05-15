@@ -132,9 +132,10 @@ Mixed GC: coleta Eden + Survivor + OLD regiões selecionadas
 
 Seleção de regiões Old para Mixed GC:
   - Ordena por "garbage fraction" (lixo / tamanho total)
-  - Coleta apenas regiões com > G1MixedGCLiveThresholdPercent vivos
-  - Para quando: bytes coletados > G1HeapWastePercent
-                 ou número de regiões coletadas > G1MixedGCCountTarget
+  - Coleta regiões com ≤ G1MixedGCLiveThresholdPercent% de dados vivos
+    (skips regiões com > threshold% vivos — muito cheias, custo > benefício)
+  - Para quando: lixo restante em old gen < G1HeapWastePercent% do heap
+                 ou número de regiões coletadas == G1MixedGCCountTarget
 
 Parâmetros:
   -XX:G1MixedGCCountTarget=8         (max mixed GCs por ciclo)

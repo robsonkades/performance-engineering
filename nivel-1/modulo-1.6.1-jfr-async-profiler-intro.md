@@ -60,7 +60,7 @@ JFR e async-profiler são as duas ferramentas fundamentais da JVM porque cobrem 
 
 **async-profiler:** profiler externo baseado em `AsyncGetCallTrace` (JVMTI) e `perf_events` do Linux. Amostras sem safepoint bias. Suporta CPU, alocação, lock, wall-clock, e cache miss profiling.
 
-**Flame graph:** visualização hierárquica de stack traces acumulados. Largura de cada frame = proporção do tempo gasto. Criado por Brendan Gregg (Netflix, 2011).
+**Flame graph:** visualização hierárquica de stack traces acumulados. Largura de cada frame = proporção do tempo gasto. Criado por Brendan Gregg (Joyent, 2011).
 
 **Safepoint:** ponto do código onde a JVM pode pausar todas as threads com segurança para GC, deoptimização, etc.
 

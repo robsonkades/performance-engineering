@@ -935,7 +935,7 @@ for (int i = 0; i < N; i++) {
 
 // Melhor (branchless via bitwise):
 for (int i = 0; i < N; i++) {
-    sum += arr[i] & -(arr[i] >> 31 ^ 1);  // sem branch: se positivo, inclui; se negativo, zero
+    sum += arr[i] & ~(arr[i] >> 31);  // sem branch: se positivo (~0 = -1 = all-ones), inclui; se negativo (~(-1) = 0), zero
 }
 // Diferença: 2-5× mais rápido para arrays com distribuição aleatória de sinais
 ```

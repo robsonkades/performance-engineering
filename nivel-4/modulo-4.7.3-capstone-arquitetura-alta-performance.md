@@ -91,7 +91,8 @@ REQUISITOS DA NOVA PLATAFORMA:
 
 ```
 DECISÃO 1: Java 21 com Virtual Threads
-  ESCOLHA:  -XX:+UseVirtualThreads para todo I/O
+  ESCOLHA:  Executors.newVirtualThreadPerTaskExecutor() para todo I/O
+            (Virtual Threads não requerem flags JVM — habilitados via API)
   MOTIVO:   Checkout é I/O-bound (Redis + Postgres + Payment Gateway)
             Virtual Threads: 500 threads = 500 carrier threads falsos.
             Virtual Threads: 500k concurrent ops com ~50 carrier threads.

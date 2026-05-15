@@ -103,7 +103,7 @@ Metaspace
 **Quando um ClassLoader é coletado:**
 - Todos os seus Metachunks são devolvidos ao pool de chunks livres
 - A memória nativa pode ser devolvida ao OS (depende do tamanho e fragmentação)
-- Em Java 21, o Metaspace tem melhor retorno de memória ao OS (JEP 387: Elastic Metaspace)
+- A partir do Java 16+, o Metaspace tem melhor retorno de memória ao OS (JEP 387: Elastic Metaspace)
 
 ### 3.2 JEP 387: Elastic Metaspace (Java 16+)
 

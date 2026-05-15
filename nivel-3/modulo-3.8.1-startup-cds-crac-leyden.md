@@ -85,7 +85,7 @@ java -Xshare:on \
      -jar myapp.jar
 ```
 
-### 3.2 Dynamic CDS (JDK 12+)
+### 3.2 Dynamic CDS (JDK 13+)
 
 ```bash
 # Dynamic CDS: dump automático no exit do processo
@@ -469,7 +469,7 @@ java -XX:ArchiveClassesAtExit=app.jsa -jar myapp.jar --exit-after-start
 - Reflection em frameworks externos → configuração complexa
 - 3 semanas de trabalho para fazer funcionar
 - Resultado: 400ms cold start ✓
-- Throughput peak: -25% (sem JIT)
+- Throughput peak: -15% (sem JIT adaptativo)
 
 **Tentativa 2: CRaC com Spring Boot 3.2 (suporte nativo)**
 ```bash

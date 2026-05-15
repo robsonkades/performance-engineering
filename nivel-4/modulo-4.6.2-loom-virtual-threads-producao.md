@@ -305,7 +305,7 @@ public class VirtualThreadAwareRateLimiter {
         }, Executors.newVirtualThreadPerTaskExecutor());
     }
     
-    // Integração com Structured Concurrency (JEP 428)
+    // Integração com Structured Concurrency (JEP 453)
     public <T> T executeWithLimit(Callable<T> task) throws Exception {
         semaphore.acquire();
         try {
@@ -318,7 +318,7 @@ public class VirtualThreadAwareRateLimiter {
 }
 
 
-// Uso com structured concurrency (Java 21 preview, Java 23 semi-permanente)
+// Uso com structured concurrency (JEP 453, Java 21 preview; JEP 480, Java 23 preview)
 import java.util.concurrent.*;
 
 public class StructuredConcurrencyExample {
@@ -619,7 +619,7 @@ java --enable-preview -Djdk.tracePinnedThreads=full PinningDemo
 - Pinning é a causa mais comum de performance ruim com virtual threads — detectar com `jdk.tracePinnedThreads=full`
 - Substituir `synchronized` por `ReentrantLock` elimina pinning — verificar bibliotecas de terceiros
 - Virtual threads escalm para 100k+ concorrência com apenas MB de memória — plataforma threads escalam para ~10k com GB
-- Structured Concurrency (JEP 428) é a forma idiomática de usar virtual threads para operações paralelas
+- Structured Concurrency (JEP 453, Java 21 preview) é a forma idiomática de usar virtual threads para operações paralelas
 - Para CPU-bound, usar platform thread pool; para I/O-bound, usar virtual threads
 
 **Próximo módulo:** 4.6.3 — Project Panama: Foreign Functions e Performance Nativa cobrirá o novo mecanismo de interoperabilidade com código nativo, substituindo JNI com performance superior.

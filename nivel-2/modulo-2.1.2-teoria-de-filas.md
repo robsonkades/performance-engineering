@@ -209,7 +209,7 @@ Isso tem uma implicação enorme: **reduzir a variabilidade do tempo de serviço
 
 ### 3.4 A fórmula geral de Kingman (G/G/1)
 
-Para distribuições arbitrárias (não necessariamente Poisson), a **fórmula de aproximação de Kingman** (também chamada de fórmula P-K ou VUT):
+Para distribuições arbitrárias (não necessariamente Poisson), a **fórmula de aproximação de Kingman** (também chamada de VUT — Variability-Utilization-Time):
 
 $$W_q \approx \frac{\rho}{1-\rho} \cdot \frac{c_a^2 + c_s^2}{2} \cdot \frac{1}{\mu}$$
 
@@ -220,6 +220,8 @@ Onde:
 **Para M/M/1:** `c_a = c_s = 1` → `Wq = ρ/(1-ρ) × 1/μ` ✓ (confirma a fórmula)
 
 **Para M/D/1:** `c_a = 1, c_s = 0` → `Wq = ρ/(1-ρ) × 0.5/μ` ✓ (metade de M/M/1)
+
+> **Nota terminológica:** Esta é a fórmula de **Kingman** (G/G/1, 1961), também chamada de **VUT** (Variability-Utilization-Time). Não confundir com a fórmula **P-K** (Pollaczek-Khinchine), que é específica para **M/G/1** (chegadas Poisson, c_a = 1) e não inclui o termo c_a.
 
 **Aplicação prática:**
 
@@ -535,10 +537,11 @@ Antes de migrar de G1 para ZGC em produção, um time usou Kingman para quantifi
 - **ZGC:** tempo médio de serviço = 5ms, desvio padrão = 0.5ms (pauses sub-ms), c_s = 0.1
 
 Com ρ = 0.75 e serviço de 5ms:
-- G1: `Wq ≈ ρ/(1-ρ) × (1 + 1.6²)/2 × 5ms = 3 × 2.28 × 5 = 34.2ms`
+- G1: `Wq ≈ ρ/(1-ρ) × (1 + 1.6²)/2 × 5ms = 3 × 1.78 × 5 = 26.7ms`
+  - `(1 + 1.6²)/2 = (1 + 2.56)/2 = 3.56/2 = 1.78`
 - ZGC: `Wq ≈ 3 × (1 + 0.1²)/2 × 5ms = 3 × 0.505 × 5 = 7.6ms`
 
-Previsão: migrar para ZGC reduziria Wq em ~78%. Medição real pós-migração: redução de 71%. O modelo foi preciso o suficiente para justificar a migração.
+Previsão: migrar para ZGC reduziria Wq em ~72% (de 26.7ms para 7.6ms). Medição real pós-migração: redução de 71%. O modelo foi preciso o suficiente para justificar a migração.
 
 ---
 

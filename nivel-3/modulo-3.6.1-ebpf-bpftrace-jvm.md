@@ -120,15 +120,15 @@ tracepoint:syscalls:sys_exit_futex
 # RECEITA 4: Run queue latency (scheduler delay)
 bpftrace -e '
 tracepoint:sched:sched_wakeup
-/pid == $1/
-{ @wakeup[tid] = nsecs; }
+/args->pid == $1/               # Java thread é o wakee (sendo acordado)
+{ @wakeup[args->pid] = nsecs; }
 
 tracepoint:sched:sched_switch
-/pid == $1/
+/args->next_pid == $1/           # Java thread está prestes a rodar
 {
-    if (@wakeup[args->next_tid]) {
-        @runq_lat_us = hist((nsecs - @wakeup[args->next_tid]) / 1000);
-        delete(@wakeup[args->next_tid]);
+    if (@wakeup[args->next_pid]) {
+        @runq_lat_us = hist((nsecs - @wakeup[args->next_pid]) / 1000);
+        delete(@wakeup[args->next_pid]);
     }
 }' $(pgrep java | head -1)
 ```
@@ -363,7 +363,7 @@ bpftrace -e 'tracepoint:syscalls:sys_enter_read /pid == $1/ { @reads++; }' <pid>
 **bpftrace revelou:**
 ```bash
 sudo bpftrace -e '
-tracepoint:sched:sched_wakeup /pid == <pid_java>/ {
+tracepoint:sched:sched_wakeup /args->pid == <pid_java>/ {
     @wakeup[args->pid] = nsecs;
 }
 tracepoint:sched:sched_switch /args->next_pid == <pid_java>/ {
@@ -428,7 +428,7 @@ perf script | /path/to/stackcollapse-perf.pl | /path/to/flamegraph.pl > flamegra
 
 - **Brendan Gregg — BPF Performance Tools** (livro O'Reilly, 2019)
 - **bpftrace reference guide:** github.com/bpftrace/bpftrace/blob/master/docs/reference_guide.md
-- **Brendan Gregg — Learning eBPF** (O'Reilly 2023)
+- **Liz Rice — Learning eBPF** (O'Reilly 2023)
 - **BCC tools:** github.com/iovisor/bcc — coleção de ferramentas eBPF prontas
 - **perf-map-agent:** github.com/jvm-profiling-tools/perf-map-agent
 - **JVM USDTs:** wiki.openjdk.org/display/HotSpot/DTrace+Probes

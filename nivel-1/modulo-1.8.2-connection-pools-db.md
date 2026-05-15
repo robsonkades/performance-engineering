@@ -306,7 +306,8 @@ Fluxo:
 Com pool de 20 conexões:
   20 conexões × 256 statements = até 5.120 prepared statements no servidor
   Cada statement consome memória no servidor (~2KB)
-  postgresql.conf: max_prepared_transactions deve ser suficiente
+  Obs: esses são prepared statements de sessão (extended query protocol), NÃO
+  confundir com max_prepared_transactions (que é para two-phase commit, 2PC)
 
 Para queries altamente variáveis (WHERE id IN (?, ?, ...) com N variável):
   Problema: cada variação é um statement diferente → cache miss constante

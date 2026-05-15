@@ -365,7 +365,8 @@ synchronized(locks[shard]) { shards[shard].get(key).increment(); }
 **Estratégia 2: ConcurrentHashMap e estruturas lock-free**
 
 ```java
-// ConcurrentHashMap: lock por segmento interno (128 segmentos por padrão)
+// ConcurrentHashMap (Java 8+): CAS por bin + synchronized por nó individual
+// (não usa segmentos fixos — granularidade proporcional ao tamanho da tabela)
 ConcurrentHashMap<String, Long> map = new ConcurrentHashMap<>();
 map.compute(key, (k, v) -> v == null ? 1L : v + 1);
 

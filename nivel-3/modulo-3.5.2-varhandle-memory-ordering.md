@@ -397,7 +397,7 @@ Em x86: a diferença entre acquire/release e volatile é pequena para reads
          A maior diferença é em WRITES: volatile write = StoreLoad fence
          release write = apenas StoreStore fence (implícito em x86, praticamente grátis)
          
-Em ARM: acquire/release são muito mais baratos que volatile (lmb vs dmb)
+Em ARM: acquire/release são muito mais baratos que volatile (LDAR/STLR vs DMB ISH)
 ```
 
 ---
@@ -525,7 +525,7 @@ Bug existia apenas em produção (ARM servers) — não reproduzia em dev (x86).
 ## 10. Leitura Canônica
 
 - **JEP 193** — Variable Handles (design doc original)
-- **JSR-133 Java Memory Model** — pubs.opengroup.org/onlinepubs/9699919799
+- **JSR-133 Java Memory Model** — especificação em jcp.org/en/jsr/detail?id=133; leitura informal recomendada: Aleksey Shipilev (veja próximo item)
 - **Aleksey Shipilev — Java Memory Model Pragmatics** (série de posts, fundamental)
 - **Doug Lea — The JSR-133 Cookbook for Compiler Writers** (barreiras em detalhe)
 - **Paul McKenney — Is Parallel Programming Hard?** (memory ordering geral, cap. 12)

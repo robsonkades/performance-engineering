@@ -345,7 +345,7 @@ import java.util.concurrent.*;
 public class SpotInterruptionHandler {
     
     private static final String IMDS_SPOT_INTERRUPTION = 
-        "http://169.254.169.254/latest/meta-data/spot/interruption-action";
+        "http://169.254.169.254/latest/meta-data/spot/instance-action";
     private static final String IMDS_TOKEN_URL = 
         "http://169.254.169.254/latest/api/token";
     

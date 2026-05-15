@@ -668,9 +668,11 @@ kubectl get hpa jvm-lab --watch
 
 ## 8. Erros Comuns e Como Evitá-los
 
-### 1. Definir limits sem requests (BestEffort QoS)
+### 1. Pod sem resources definidos (BestEffort QoS)
 
-**Problema:** Pod sem `requests` tem QoS class "BestEffort" — é o primeiro a ser evicted quando o nó tem pressão de memória, mesmo que ainda tenha memória disponível.
+**Problema:** Pod sem nenhum `requests` nem `limits` tem QoS class "BestEffort" — é o primeiro a ser evicted quando o nó tem pressão de memória, mesmo que ainda tenha memória disponível.
+
+Nota: definir apenas `limits` sem `requests` explícitos NÃO resulta em BestEffort — o Kubernetes copia automaticamente os `limits` para `requests`, resultando em QoS "Guaranteed". BestEffort só ocorre quando NENHUM resource é definido (nem requests nem limits).
 
 **Solução:** Sempre definir `requests`. Para QoS "Guaranteed" (o mais seguro), definir `requests == limits`.
 

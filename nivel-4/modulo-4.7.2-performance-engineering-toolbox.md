@@ -857,7 +857,7 @@ class FirstResponder:
         return f"Info salva em: {histo_file}"
 
     def _gc_status(self) -> str:
-        output = self._run_jcmd("GC.stats")
+        output = self._run_jcmd("GC.heap_info")
         gc_file = self.report_dir / "gc-stats.txt"
         gc_file.write_text(output)
         return f"GC stats em: {gc_file}"
@@ -1086,8 +1086,7 @@ services:
     image: jaegertracing/all-in-one:1.52
     ports:
       - "16686:16686"  # UI
-      - "4317:4317"    # OTLP gRPC
-      - "4318:4318"    # OTLP HTTP
+      # Não expõe 4317/4318 externamente — o otel-collector recebe OTLP e encaminha ao Jaeger
     environment:
       - COLLECTOR_OTLP_ENABLED=true
       - SPAN_STORAGE_TYPE=memory
@@ -1096,7 +1095,8 @@ services:
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.90.0
     ports:
-      - "4317:4317"   # OTLP gRPC input
+      - "4317:4317"   # OTLP gRPC input (único ponto de entrada externo)
+      - "4318:4318"   # OTLP HTTP input
       - "8888:8888"   # metrics
     volumes:
       - ./otel-collector.yml:/etc/otelcol-contrib/config.yaml
