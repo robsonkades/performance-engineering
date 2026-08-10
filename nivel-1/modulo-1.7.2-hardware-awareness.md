@@ -1,1020 +1,871 @@
 # Módulo 1.7.2 — Hardware Awareness: CPU Caches, NUMA e False Sharing
 
-> **Pré-requisitos:** módulo 1.7.1 (Linux e OS para JVM), 1.5.1 (JMM Foundations)
-> **Tempo estimado:** 4 horas
+> **Pré-requisitos:** [Módulo 1.7.1 — Linux e OS para JVM], [Módulo 1.5.1 — JMM Foundations], [Módulo 1.2.1 — Mapa da JVM]
+> **Tempo estimado:** 4–5 horas
 > **Pilar:** 7 — Plataforma, OS & Hardware
 > **Nível:** 1 — Foundations
+> **Baseline:** OpenJDK 25 LTS (HotSpot) em x86-64. Diferenças em aarch64 são sinalizadas — e neste módulo elas importam mais do que de costume.
 
 ---
 
 ## 1. Contexto e Motivação
 
-### Problema real
+### Qual problema isso resolve
 
-Um `AtomicLong.incrementAndGet()` custa 3 ns em um core sem contenção. Se dois threads no mesmo processo atualizam variáveis **diferentes** que residem na mesma cache line de 64 bytes, o custo sobe para 300 ns — **100× mais lento**. O código está correto, não há race condition, não há lock, não há contenção lógica visível. A performance é catastrófica por causa de física: dois núcleos disputam o mesmo bloco de 64 bytes na hierarquia de cache.
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.**
 
-Isso não é um bug de concorrência. É um bug de layout de memória.
+Um time refatorou a classe de métricas de um serviço de processamento de eventos. A mudança foi trivial: dois contadores novos, `errorCount` e `retryCount`, ao lado dos dois que já existiam. Nenhuma lógica alterada, nenhum lock novo, revisão aprovada em minutos.
 
-### Por que isso importa
+O throughput caiu por um fator próximo de quatro. E, ao aumentar o número de threads de trabalho de quatro para oito, caiu mais — o oposto do que qualquer modelo de paralelismo previa.
 
-A JVM oferece uma ilusão de abstração: você escreve `long counter`, não `cache line slot 3 do Core 0`. Mas o hardware não conhece nem respeita essa abstração. A CPU opera em cache lines de 64 bytes. O protocolo MESI invalida linhas inteiras. O prefetcher lê sequências de linhas. O NUMA controller mede latência por socket, não por objeto.
+Não havia bug de concorrência: os contadores eram independentes, cada thread escrevia no seu. Não havia lock. O flame graph de CPU mostrava o tempo concentrado em uma instrução de incremento que deveria custar um punhado de ciclos.
 
-A diferença de latência entre um acesso bem posicionado e um mal posicionado:
+A causa era física. Os quatro contadores ficaram dentro dos mesmos 64 bytes de memória, e 64 bytes é a unidade indivisível com que o hardware opera. Cada escrita de cada thread invalidava a cópia da linha nos outros núcleos, e cada núcleo tinha de buscá-la de volta antes de conseguir escrever de novo.
 
-| Fonte | Latência típica | Ciclos (4GHz) |
-|-------|----------------|----------------|
-| Registrador | 0 ns | 0 |
-| L1 Cache (32–64 KB, por core) | 1 ns | ~4 |
-| L2 Cache (256 KB–1 MB, por core) | 4 ns | ~12 |
-| L3 Cache (6–64 MB, compartilhado) | 20–40 ns | ~40–80 |
-| RAM (DRAM, acesso local) | 60–100 ns | ~200–300 |
-| RAM (DRAM, acesso NUMA remoto) | 150–300 ns | ~500–900 |
+O ponto do módulo: **abaixo da JVM existe uma camada que não conhece objetos, campos nem threads — só linhas de 64 bytes e um protocolo de coerência.** Quando o seu layout de dados briga com essa camada, o custo não aparece em nenhuma métrica de GC, de lock ou de I/O. Aparece como uma instrução simples que ficou cem vezes mais cara.
 
-Código que opera em dados L1 vs. dados em RAM remoto pode ser **50–100× mais rápido** com o mesmo algoritmo e mesmo número de operações.
+### A hierarquia, com números
 
-### Sintomas comuns de problemas de cache
+**Tabela 1.7.2-1 — Latência por nível (ordem de grandeza; ciclos calculados a 4 GHz, onde 1 ciclo = 0,25 ns)**
 
-- Throughput não escala com número de threads — escala até 2–4, depois degrada
-- Latência de operação muito acima do custo teórico (3 ns → 300 ns para operações atômicas)
-- `perf stat` mostra LLC-load-miss rate > 5–10%
-- Flame graph CPU-on mostra tempo em stalls (não em lógica de aplicação)
-- Servidor dual-socket com latência inconsistente entre requests (50th vs 99th percentile spread)
-- Benchmark com 1 thread: 1B ops/s; com 8 threads: 800M ops/s (linear esperado: 8B ops/s)
+| Origem do dado | Latência típica | Ciclos a 4 GHz |
+|---|---|---|
+| Registrador | — | 0 |
+| L1 de dados (32–64 KB, por núcleo) | ~1 ns | ~4 |
+| L2 (256 KB–2 MB, por núcleo) | ~4 ns | ~16 |
+| L3 / LLC (8–64 MB, compartilhada) | ~20–40 ns | ~80–160 |
+| DRAM local | ~80–100 ns | ~320–400 |
+| DRAM remota (outro socket NUMA) | ~150–300 ns | ~600–1200 |
 
-### Por que aprender isso
+> **Armadilha:** a coluna de ciclos precisa ser **calculada** a partir da frequência, nunca copiada de outra tabela. Boa parte do material publicado traz colunas incoerentes entre si — porque foram montadas para frequências diferentes e depois misturadas. Refaça a conta para o seu hardware: `ciclos = latência_ns × frequência_GHz`. E note que os valores absolutos variam bastante por geração; o que é estável é a **razão** entre os níveis, que é o que sustenta as decisões de layout.
 
-Otimizações de algoritmo (O(log n) vs. O(n)) e de paralelismo (Amdahl's Law) têm teto definido pelo hardware. Código cache-friendly pode superar algoritmos "melhores" em coleções reais. False sharing é invisível ao profiler de CPU convencional (aparece como tempo "gasto" na instrução, não como latência do hardware). NUMA é ignorado por padrão na JVM e pode destruir a linearidade de escala esperada.
+### Sintomas comuns
+
+- Throughput que escala até duas ou três threads e depois **degrada** ao adicionar mais.
+- Uma operação atômica simples com latência muito acima do custo teórico.
+- `perf stat` com taxa alta de `LLC-load-misses` sem que o working set justifique.
+- Flame graph de CPU concentrado em instruções triviais — o tempo está no *stall*, não na lógica.
+- Latência inconsistente entre requisições em servidor multi-socket, com p99 muito distante da p50.
+- Uma refatoração sem alteração de lógica que muda o desempenho de forma desproporcional.
 
 ---
 
 ## 2. Fundamentos Conceituais
 
-### Cache line
+### Linha de cache
 
-Unidade mínima de transferência entre todos os níveis da hierarquia de memória. **64 bytes** em toda arquitetura x86-64 e ARM moderna (desde ~2000). Toda operação de leitura ou escrita carrega ou invalida 64 bytes, mesmo que você acesse apenas 1 byte. Nunca se acessa um byte individual na hierarquia de cache — sempre uma cache line completa.
+A unidade mínima de transferência entre todos os níveis da hierarquia. Ler um único byte carrega a linha inteira; escrever um único byte marca a linha inteira como modificada. **Não existe acesso a byte individual na hierarquia de cache.**
 
-### MESI Protocol
+O tamanho é **64 bytes** em x86-64 (Intel e AMD, todas as gerações relevantes). Em aarch64 varia: Graviton e a maioria dos servidores usam 64 bytes; **Apple Silicon usa 128 bytes**; POWER usa 128. Como o valor determina toda a aritmética de padding deste módulo, verifique em vez de assumir:
 
-Protocolo de coerência de cache. Cada cache line em cada core tem um estado:
+```bash
+# Linux
+cat /sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size
+# macOS
+sysctl hw.cachelinesize
+```
 
-- **M (Modified):** o core tem a única cópia válida, e ela foi modificada. Memória principal está desatualizada.
-- **E (Exclusive):** o core tem a única cópia válida e é idêntica à memória principal.
-- **S (Shared):** múltiplos cores têm cópia desta cache line. Todos concordam com o valor.
-- **I (Invalid):** a cópia local está obsoleta e deve ser descartada antes de qualquer uso.
+### Protocolo MESI
 
-Transição crítica para false sharing: qualquer **escrita** força a linha para **M** no core que escreveu e para **I** em **todos os outros cores que têm a linha**. Mesmo que estejam escrevendo em bytes diferentes dentro da linha.
+Cada linha, em cada cache de cada núcleo, está em um de quatro estados:
+
+- **M (Modified):** este núcleo tem a única cópia válida e a modificou. A memória está desatualizada.
+- **E (Exclusive):** este núcleo tem a única cópia, idêntica à memória.
+- **S (Shared):** vários núcleos têm cópia; todas concordam.
+- **I (Invalid):** a cópia local está obsoleta e não pode ser usada.
+
+A transição que importa: **qualquer escrita leva a linha para M no núcleo que escreveu e para I em todos os outros que a tinham.** O protocolo opera sobre a linha inteira e não sabe distinguir quais bytes dentro dela cada núcleo usa.
 
 ### False sharing
 
-Fenômeno onde dois ou mais threads **modificam variáveis logicamente independentes** que residem na **mesma cache line física**. O MESI protocol invalida a linha inteira, forçando cada thread a recarregá-la antes de cada escrita. O custo efetivo de cada operação sobe de L1 (1 ns) para L3 ou RAM (40–100 ns).
+Duas ou mais threads modificam variáveis **logicamente independentes** que residem na **mesma linha física**. O MESI invalida a linha inteira a cada escrita, e cada thread precisa readquiri-la antes da próxima. O custo de cada operação salta do L1 para o tráfego de coerência entre núcleos.
 
-Falso: porque não há conflito de dados.
-Sharing: porque os threads compartilham, involuntariamente, a cache line.
+*Falso* porque não há dado compartilhado. *Sharing* porque as threads compartilham, sem saber, os mesmos 64 bytes.
 
-### True sharing
+**True sharing** é o contraste: várias threads acessam a **mesma** variável. Também há invalidação, mas ela é semanticamente necessária — existe contenção real, e a solução é algorítmica, não de layout.
 
-Contraste com false sharing: múltiplos threads acessam **a mesma variável**. True sharing também sofre invalidação de cache line, mas é semanticamente necessário — há contenção real sobre um dado compartilhado.
+> **Insight:** a distinção é o que decide a correção. False sharing se resolve **movendo os dados** — padding, separação em objetos distintos, um array por thread. True sharing não se resolve com padding nenhum: exige reduzir a frequência de acesso ao dado compartilhado (agregação local, `LongAdder`, particionamento) ou aceitar o custo. Aplicar padding a um caso de true sharing gasta memória e não muda nada, e é um erro comum de quem aprendeu só metade do conceito.
 
-### NUMA (Non-Uniform Memory Access)
+### NUMA
 
-Arquitetura de memória em servidores multi-socket onde cada processador (socket) tem acesso **rápido** à sua memória local e acesso **lento** (via interconexão QPI/UPI) à memória de outros sockets. O termo "não-uniforme" refere-se à latência: depende de onde o dado está fisicamente, não apenas do que está sendo lido.
+Em servidores multi-socket, cada socket tem memória local, acessada rapidamente, e acessa a memória dos outros sockets por uma interconexão (UPI na Intel, Infinity Fabric na AMD) com latência maior e banda menor. "Não-uniforme" é isso: a latência depende de **onde o dado está fisicamente**, não do que ele é.
 
 ### Prefetcher
 
-Hardware que antecipa acesso à memória. Detecta padrões sequenciais e stride (ex: `array[i]`, `array[i+4]`, ...) e carrega as próximas cache lines antes que a CPU as solicite. Acesso aleatório (pointer chasing) anula o prefetcher. Acesso sequencial a arrays primitivos aproveita o prefetcher ao máximo.
+Hardware que antecipa acessos. Detecta padrões regulares — sequência com passo constante — e carrega as linhas seguintes antes que sejam pedidas. Acesso sequencial a arrays primitivos é o caso ideal. Acesso por ponteiro (listas encadeadas, árvores, arrays de objetos) é o caso em que ele não tem como funcionar: o endereço seguinte só é conhecido depois que o atual chegou.
 
-### Cache-friendly vs. cache-hostile
+### Cache-friendly e cache-hostile
 
-- **Cache-friendly:** acesso sequencial, objetos pequenos, arrays primitivos, structs compactas.
-- **Cache-hostile:** pointer chasing (linked lists, trees), boxing, arrays de objetos com ponteiros espalhados no heap, objetos grandes que ultrapassam L1/L2.
+- **Amigável:** varredura sequencial, arrays de primitivos, objetos pequenos, dados quentes agrupados.
+- **Hostil:** perseguição de ponteiros, boxing, arrays de objetos espalhados no heap, dados quentes e frios misturados na mesma estrutura.
 
 ---
 
 ## 3. Base Teórica
 
-### 3.1 Modelo de latência efetiva de memória
+### Latência efetiva de memória
 
-O tempo médio de acesso a memória é modelado por uma série de caches hierárquicas:
-
-```
-T_efetivo = h₁·t₁ + (1-h₁)·h₂·t₂ + (1-h₁)(1-h₂)·h₃·t₃ + (1-h₁)(1-h₂)(1-h₃)·t_RAM
-
-Onde:
-  hₙ = hit rate do nível n (0.0 a 1.0)
-  tₙ = latência do nível n
-
-Valores típicos de servidores modernos:
-  h₁ ≈ 0.85–0.95  t₁ = 1 ns
-  h₂ ≈ 0.90–0.95  t₂ = 4 ns
-  h₃ ≈ 0.90–0.99  t₃ = 30 ns
-  t_RAM = 80 ns
-```
-
-**Exemplo prático — acesso a array de 1M longs:**
-
-Se o array cabe em L3 (8 MB):
+Modelando a hierarquia como uma cascata de tentativas:
 
 ```
-T_efetivo ≈ 0.90 × 1ns + 0.09 × 4ns + 0.009 × 30ns + 0.001 × 80ns
-           ≈ 0.90 + 0.36 + 0.27 + 0.08
-           ≈ 1.61 ns/acesso
+T = h₁·t₁
+  + (1−h₁)·h₂·t₂
+  + (1−h₁)(1−h₂)·h₃·t₃
+  + (1−h₁)(1−h₂)(1−h₃)·t_RAM
+
+hₙ = taxa de acerto NO NÍVEL n, dado que os anteriores erraram
+tₙ = latência do nível n
 ```
 
-Se o array não cabe em L3 (working set > LLC):
+**Caso A — working set cabe na L3:** `h₁ = 0,90`, `h₂ = 0,90`, `h₃ = 0,95`
 
 ```
-T_efetivo ≈ 0.90 × 1ns + 0.09 × 4ns + 0.01 × 30ns + 0.09 × 80ns  ← h₃ cai para 0.90
-           ≈ 0.90 + 0.36 + 0.30 + 7.20
-           ≈ 8.76 ns/acesso  ← 5× mais lento
+Pesos:  L1 = 0,90
+        L2 = 0,10 × 0,90            = 0,090
+        L3 = 0,10 × 0,10 × 0,95     = 0,0095
+        RAM= 0,10 × 0,10 × 0,05     = 0,0005     (soma = 1,000 ✓)
+
+T = 0,90×1 + 0,090×4 + 0,0095×30 + 0,0005×90 ≈ 0,90 + 0,36 + 0,29 + 0,05 ≈ 1,60 ns
 ```
 
-A queda de hit rate no nível mais caro da hierarquia domina o resultado. Esta é a razão pela qual working set size é uma das métricas mais importantes em performance engineering.
-
-### 3.2 Throughput degradation com false sharing
-
-Com N threads modificando variáveis distintas na mesma cache line:
+**Caso B — working set excede a LLC:** o mesmo `h₁` e `h₂`, mas `h₃` cai para 0,20
 
 ```
-Throughput_false_sharing ≈ Throughput_single_thread / N × overhead_MESI
+Pesos:  L1 = 0,90
+        L2 = 0,090
+        L3 = 0,10 × 0,10 × 0,20     = 0,002
+        RAM= 0,10 × 0,10 × 0,80     = 0,008      (soma = 1,000 ✓)
 
-Onde overhead_MESI inclui:
-  - Invalidação da cache line em todos os outros cores
-  - Round-trip via L3 ou RAM para obter a linha atual
-  - Write-back da linha modificada antes de ceder
-
-Custo por operação com false sharing: 100–300 ns (vs. 1–3 ns sem)
-Degradação com 8 threads: até 800× vs. expectativa linear
+T = 0,90 + 0,36 + 0,06 + 0,72 ≈ 2,04 ns
 ```
 
-**Cálculo de custo de invalidação:**
+A queda de acerto no nível mais caro domina o resultado, e é por isso que o tamanho do working set é uma das grandezas mais importantes de engenharia de performance. **Confira sempre que os pesos somam 1** — modelos hierárquicos aplicados de forma descuidada produzem pesos que somam mais que 100%, e um número plausível pelo motivo errado.
 
-- Cache line ping-pong entre dois cores via L3: ~40 ns round-trip
-- Via RAM (LLC miss): ~80–100 ns round-trip
-- Frequência típica de incremento de contador: 1 operação por 3 ns
-- Com false sharing, frequência efetiva: 1 operação por 100–300 ns
-- Degradação: 33–100×
+> **Armadilha:** o modelo é **serial** e por isso superestima. Processadores modernos têm *memory-level parallelism*: dezenas de faltas de cache ficam pendentes ao mesmo tempo, e suas latências se sobrepõem em vez de somar. Em código com boa taxa de acesso independente, a latência efetiva observada pode ser uma fração do que a fórmula prevê. Use o modelo para entender **qual nível domina**, não para prever tempo absoluto — para isso, meça.
 
-### 3.3 Análise de stride e prefetcher
+### O custo do false sharing
 
-O hardware prefetcher é ativado por padrões regulares:
+O ciclo, por operação, quando duas threads em núcleos distintos escrevem na mesma linha:
 
 ```
-Stride regular (detectado e prefetchado):
-  Acesso: base + 0×8, base + 1×8, base + 2×8, ... → stride = 8 bytes
-
-Acesso a long[] sequencialmente:
-  for (int i = 0; i < array.length; i++) sum += array[i];
-  
-  Cada cache line carrega 8 longs. Prefetcher carrega next line antes de necessária.
-  Custo amortizado: próximo de L1 latência mesmo para array maior que L1.
-
-Acesso aleatório (não prefetchado):
-  long[] arr = ...; int[] indices = shuffle(range(N));
-  for (int i : indices) sum += arr[i]; 
-  
-  Cada acesso → cache miss potencial → RAM latency
-  Para N > LLC size: custo = N × t_RAM (sem amortização)
+1. Núcleo A escreve  → linha vai para M em A, I em B
+2. Núcleo B escreve  → B pede a linha; A a cede (write-back ou transferência
+                       direta entre caches); linha vai para M em B, I em A
+3. Repete indefinidamente — "ping-pong" de linha de cache
 ```
 
-**Relação stride × cache line:**
+O custo de cada transferência é o de uma ida à L3 compartilhada (dezenas de ns) ou, entre sockets, o da interconexão (mais de 100 ns). Comparado ao ~1 ns de um acerto em L1, isso coloca a degradação **na faixa de uma a duas ordens de grandeza por operação**, e a degradação cresce com o número de núcleos disputando a linha.
+
+Não adote um multiplicador fixo: ele depende de topologia, de frequência e do padrão de escrita. O número que vale é o que o laboratório da Seção 7 vai lhe dar, na sua máquina.
+
+### Passo de acesso e prefetcher
 
 ```
-Cache line = 64 bytes
-Para long[] (8 bytes por elemento): 8 elementos por cache line
+Linha de cache = 64 bytes
+long[]  → 8 bytes por elemento → 8 elementos por linha
+int[]   → 4 bytes por elemento → 16 elementos por linha
 
-Stride ótimo para coluna em matriz:
-  int[][] matrix = new int[M][N];  // Row-major layout em Java
-  
-  Acesso por linha: matrix[i][j], matrix[i][j+1], ...  → stride = 4 bytes  ✓ prefetched
-  Acesso por coluna: matrix[0][j], matrix[1][j], ...   → stride = N×4 bytes → L3/RAM miss
-  
-  Para N=1000: stride = 4000 bytes = 62,5 cache lines por acesso de coluna
+Varredura sequencial de long[]:
+  for (int i = 0; i < a.length; i++) s += a[i];
+  → passo de 8 bytes; uma falta a cada 8 elementos; o prefetcher cobre o resto
+
+Varredura por coluna de int[M][N] (Java é row-major):
+  a[0][j], a[1][j], ...
+  → passo de N×4 bytes
+  → com N = 1000: passo de 4000 bytes = 62,5 linhas por acesso
+  → uma linha inteira carregada por elemento útil: ~94% da banda desperdiçada
 ```
 
-### 3.4 NUMA: topologia e bandwidth
-
-Em servidores dual-socket Intel Xeon (típico em produção):
+### NUMA: latência e banda
 
 ```
-Latência de acesso local:  ~80 ns (RAM no mesmo socket)
-Latência de acesso remoto: ~150–300 ns (RAM no outro socket via UPI)
-Fator NUMA: 2–3,5×
+Local:  ~80–100 ns
+Remoto: ~150–300 ns     → fator ~2–3×
 
-Se 50% dos acessos de memória de um thread são remotos:
-  T_médio = 0.50 × 80ns + 0.50 × 250ns = 165 ns
-  vs. T_local = 80 ns → 2× mais lento
+Se metade dos acessos de uma thread for remota:
+  T = 0,5 × 90 + 0,5 × 220 = 155 ns   contra 90 ns local → ~1,7×
 
-Bandwidth: cada socket tem seu canal de memória
-  Acesso local: até 200 GB/s (DDR5 quad-channel)
-  Acesso remoto: limitado pela bandwidth da UPI (~80 GB/s total)
+Banda: cada socket tem seus próprios canais de memória.
+       O acesso remoto compete pela interconexão, cuja banda é
+       tipicamente uma fração da banda local agregada.
 ```
+
+A matriz de distâncias reportada por `numactl --hardware` (tipicamente `10` local e `21` remoto) é uma razão relativa declarada pelo firmware, não uma latência em nanossegundos — útil para descobrir a topologia, inútil como número absoluto.
 
 ---
 
 ## 4. Funcionamento na JVM
 
-### 4.1 Layout de objetos no heap (HotSpot)
+### Layout de objeto no HotSpot
 
-O HotSpot aloca objetos com um cabeçalho fixo seguido de campos ordenados por tamanho decrescente (com `-XX:+CompactFields`, ativo por padrão):
+Um objeto tem cabeçalho seguido dos campos. Com *compressed class pointers* ativos (default em heaps abaixo de 32 GB), o cabeçalho tem **12 bytes**: 8 de mark word e 4 de ponteiro de classe.
+
+O algoritmo de layout do HotSpot desde o **JDK 15** (JDK-8237767, *field layout computation overhaul*) agrupa campos por tamanho decrescente e **preenche os buracos de alinhamento com campos menores**. Cada tipo é alinhado ao seu tamanho: `long` e `double` em fronteiras de 8 bytes, `int` e `float` em 4, `short` em 2.
+
+> **Específico de versão:** a flag `-XX:+CompactFields`, que aparece em material mais antigo como responsável por esse comportamento, foi **deprecada no JDK 14, obsoletada no 15 e expirada no 16** — ela não existe no baseline. A flag de compatibilidade `-XX:-UseEmptySlotsInSupers`, que restaurava o layout pré-15, foi **removida no JDK 23**. Não há nada a ligar ou desligar: o layout do JDK 15+ é o único.
 
 ```
-Objeto Java — layout típico com CompressedOops ativo:
-
-┌──────────────────────────────────────────────────┐
-│ Mark word (8 bytes)                               │
-│   bits: [hashcode | age | lock state | flags]    │
-├──────────────────────────────────────────────────┤
-│ Class pointer (4 bytes — comprimido)              │
-│   klass pointer → metaspace                      │
-├──────────────────────────────────────────────────┤
-│ Padding para alinhamento (0–4 bytes)              │
-├──────────────────────────────────────────────────┤
-│ Campos (ordem: longs/doubles, ints, shorts,       │
-│         bytes/booleans, references)               │
-└──────────────────────────────────────────────────┘
-
-Exemplo:
 class Counter {
-    volatile long value;  // offset 12 (após header de 12 bytes)
-    int id;               // offset 20
-    boolean active;       // offset 24
-    // 7 bytes padding para alinhar próximo objeto a 8 bytes
+    volatile long value;
+    int id;
+    boolean active;
 }
-Total: 32 bytes
+
+Layout real (JOL, cabeçalho de 12 bytes):
+  OFF  SZ      TIPO   CAMPO
+    0   8             (mark word)
+    8   4             (class pointer, comprimido)
+   12   4       int   id          ← preenche o buraco de alinhamento
+   16   8      long   value       ← alinhado a 8: NÃO cabe no offset 12
+   24   1   boolean   active
+   25   7             (padding até o alinhamento do objeto)
+  Instance size: 32 bytes
 ```
 
-**Inspecionar com JOL:**
+> **Armadilha:** o erro mais comum ao raciocinar sobre layout é supor que o primeiro campo começa no offset 12 seja qual for o tipo. Um `long` **não pode** ficar no offset 12 — ele é alinhado a 8 bytes e vai para o 16. O buraco de 12 a 15 é preenchido por um campo de 4 bytes, se houver um; senão fica vazio. Errar isso desloca todos os offsets seguintes e leva a conclusões erradas sobre quais campos dividem a mesma linha. **Não calcule offsets de cabeça: rode o JOL.**
+
+### Compact Object Headers — product no JDK 25
+
+> **Específico de versão (JDK 25):** o **JEP 519** promoveu *Compact Object Headers* a recurso de produto (era experimental no 24, via JEP 450). Com `-XX:+UseCompactObjectHeaders`, o cabeçalho passa de 12 para **8 bytes**. A flag está **desligada por default** no JDK 25.
+
+O efeito sobre este módulo é direto, e vale mais que a economia de memória: **mudam todos os offsets, e com eles quantos campos cabem na primeira linha de cache.**
+
+```
+class EventStats { volatile long p0..p7; }    // 8 contadores
+
+Cabeçalho de 12 bytes (default no 25):
+  0–7 mark | 8–11 klass | 12–15 vazio | p0=16 p1=24 p2=32 p3=40 p4=48 p5=56 | p6=64 p7=72
+  Instance size: 80 bytes
+  → linha 0 (bytes 0–63): p0, p1, p2, p3, p4, p5   →  SEIS contadores em conflito
+  → linha 1 (bytes 64–127): p6, p7
+
+Com -XX:+UseCompactObjectHeaders (8 bytes):
+  0–7 header | p0=8 p1=16 p2=24 p3=32 p4=40 p5=48 p6=56 | p7=64
+  Instance size: 72 bytes
+  → linha 0: p0 a p6                              →  SETE contadores em conflito
+  → linha 1: p7
+```
+
+O cabeçalho compacto melhora densidade e footprint — e, neste caso específico, **piora** o false sharing, por empacotar mais campos quentes na mesma linha. É um bom lembrete de que otimizações de memória e de coerência puxam em direções diferentes, e que a resposta é medir os dois cenários.
 
 ```bash
-# Java Object Layout — ferramenta essencial para hardware awareness
-java -jar jol-cli.jar internals Counter
-
-# Saída mostra:
-# - offset de cada campo
-# - bytes de padding adicionados
-# - tamanho total do objeto
-# - alignment gaps
+java -XX:+UseCompactObjectHeaders -cp ... org.openjdk.jol.Main internals lab.EventStats
 ```
 
-### 4.2 Como false sharing acontece em objetos Java
+### Um limite honesto: o objeto não está alinhado à linha de cache
 
-```
-class EventProcessor {
-    volatile long eventsProcessed;  // offset 12 (header=12 bytes)
-    volatile long errorsCount;       // offset 20
-}
+O alinhamento default de objetos é de **8 bytes** (`-XX:ObjectAlignmentInBytes=8`), não 64. Isso significa que um objeto pode começar em qualquer múltiplo de 8, e portanto o "byte 0 do objeto" quase nunca coincide com o "byte 0 de uma linha de cache". Dois campos com offsets 56 e 64 **provavelmente** estão em linhas diferentes, mas não há garantia.
 
-Cache line 1 (bytes 0–63):
- [  mark_word(8)  ][  klass(4)  ][pad(4)][  eventsProcessed(8)  ][  errorsCount(8)  ][24 livres]
- 
-Thread A escreve em eventsProcessed → invalida a cache line INTEIRA em Thread B's L1/L2
-Thread B escreve em errorsCount    → invalida a cache line INTEIRA em Thread A's L1/L2
-Ambas as threads leem/escrevem a mesma linha → MESI ping-pong constante
-```
+> **Armadilha:** e há um segundo limite, mais fundamental: **o GC move objetos.** Qualquer raciocínio baseado em endereço absoluto — alinhamento à linha, distância entre dois objetos, aliasing de conjunto de cache — é desfeito na primeira coleta que compacta. Em Java, a única mitigação estável é o padding **dentro** do objeto, porque ele acompanha o objeto quando ele se move. Separar dois objetos "por endereço" não é uma técnica disponível.
 
-### 4.3 @Contended — mecanismo JVM
+### `@Contended`
 
-A anotação `jdk.internal.vm.annotation.@Contended` instrui o JVM a adicionar **128 bytes de padding** ao redor do campo anotado:
+A anotação `jdk.internal.vm.annotation.@Contended` instrui a JVM a inserir padding ao redor do campo ou grupo anotado. A largura é controlada por `-XX:ContendedPaddingWidth`, **default 128 bytes**.
 
-```
-class PaddedCounter {
-    @Contended volatile long value;
-}
+> **Insight:** 128 e não 64 — e a razão não é que exista L1 com linhas de 128 bytes em x86. É o **prefetcher de linha adjacente**: processadores Intel buscam linhas em pares, de modo que tocar uma linha traz a vizinha para a cache. Com padding de apenas 64 bytes, dois campos em linhas adjacentes ainda poderiam sofrer invalidação por esse mecanismo. Em plataformas com linha de 128 bytes (Apple Silicon), o default coincide com a linha por outro motivo.
 
-Layout real no heap:
-[header: 12 bytes][pad_before: 128 bytes][value: 8 bytes][pad_after: 128 bytes]
-Total: ~276 bytes por objeto
+Para usar em código de aplicação são necessárias **duas** coisas, e omitir a segunda é o erro que mais aparece:
 
-Cada instância ocupa 4–5 cache lines — mas nenhuma linha é compartilhada com outros campos hot.
+```bash
+# Compilação: o pacote é interno e não é exportado
+javac --add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED ...
+
+# Execução: sem esta flag a anotação é IGNORADA em silêncio fora do java.base
+java -XX:-RestrictContended --add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED ...
 ```
 
-128 bytes (em vez de 64) para cobrir CPUs que têm L1 cache lines de 128 bytes com interleaving hardware (Intel Sandy Bridge e posterior).
+Depender de API interna em código de produção é uma decisão com custo de manutenção. Na maior parte dos casos, `LongAdder` — que usa `@Contended` internamente, sem exigir nada de você — ou padding manual resolvem o mesmo problema sem acoplar o build a um pacote interno do JDK.
 
-### 4.4 JIT e otimizações de acesso a memória
+### JIT e acesso à memória
 
-O C2 compiler aplica otimizações que interagem com a hierarquia de cache:
+**Escape analysis e scalar replacement.** Se o C2 prova que um objeto não escapa, ele pode eliminar a alocação e manter os campos em registradores — pressão zero sobre a cache para objetos locais. Os limites dessa análise estão no Módulo 1.4.2.
 
-**Escape Analysis e Scalar Replacement:**
-```
-// Se o JIT detecta que um objeto não escapa do método:
-Point p = new Point(x, y);   // objeto no heap
-double dist = Math.sqrt(p.x*p.x + p.y*p.y);
+**Manter valores em registrador.** Em um acumulador de laço não-`volatile`, o C2 mantém a soma em registrador e não toca a memória. Marcá-lo `volatile` obriga cada operação a ir à memória **e** impõe barreira — o que em um laço quente muda o custo em ordens de grandeza (Módulo 1.5.1).
 
-// C2 pode eliminar a alocação e trabalhar com p.x, p.y em registradores
-// → zero cache pressure para objetos locais que não escapam
-```
+### GC e localidade
 
-**Eliminação de leitura redundante:**
-```java
-// Se field não for volatile, JIT pode cachear em registrador:
-int sum = 0;
-for (int i = 0; i < arr.length; i++) {
-    sum += arr[i];  // JIT pode manter sum em registrador, não em memória
-}
-// Sem acesso à memória para sum durante o loop — totalmente em registrador
+Coletores que copiam (Serial, Parallel, G1, ZGC, Shenandoah) movem objetos, com dois efeitos opostos:
 
-// Com volatile: CADA += é um acesso à memória com barreira
-volatile int sum = 0;  // força cache flush/reload em cada operação
-```
+- **A favor:** a alocação sequencial em TLAB coloca objetos criados juntos em posições adjacentes, e a compactação preserva ou melhora isso.
+- **Contra:** a promoção para a old gen pode afastar objetos que são usados juntos, e a thread que os consome pode acabar em outro nó NUMA.
 
-### 4.5 GC e localidade de memória
+`-XX:+UseNUMA` melhora a localidade de **alocação** (TLABs por nó) em Parallel GC e, desde o JDK 14, em G1 (JEP 345, apenas Linux). Com Serial, ZGC ou Shenandoah, a flag é aceita e não faz o que se espera — o ZGC tem tratamento próprio de NUMA, não controlado por ela. Nenhuma delas impede a perda de localidade após promoção.
 
-GCs copiadores (G1, ZGC, Shenandoah) movem objetos:
-
-```
-Eden allocation: objetos criados em sequência ficam adjacentes → boa localidade
-                 Young gen collection compacta → mantém localidade
-
-Old Gen promotion: objetos sobreviventes copiados para old gen
-                   Podem ser copiados longe de objetos correlacionados → perda de localidade
-
-Impacto NUMA com GC:
-- Thread alocou objeto em NUMA node 0 (TLAB no node 0)
-- GC thread (pode estar no node 1) move o objeto para old gen
-- Objeto agora está no node 1
-- Thread original (no node 0) acessa o objeto → NUMA remote access
-- -XX:+UseNUMA não impede degradação de localidade após GC
-```
-
-### 4.6 Arrays no heap — contiguidade garantida
+### Arrays: o que é contíguo e o que não é
 
 ```java
-// Array primitivo: 100% contíguo em memória
-long[] arr = new long[1000];
-// Layout: [header][length][val0][val1]...[val999]
-// 1000 × 8 bytes = 8000 bytes = 125 cache lines
-// Acesso sequencial: prefetcher antecipa cada próxima linha ✓
+long[] valores = new long[1000];
+// [cabeçalho][length][v0][v1]...[v999]  — 100% contíguo
+// 8000 bytes = 125 linhas; varredura sequencial é o caso ideal do prefetcher
 
-// Array de objetos: apenas referências são contíguas
-Long[] arr = new Long[1000];  
-// Layout: [header][length][ref0][ref1]...[ref999]
-//          refs apontam para 1000 objetos Long ESPALHADOS no heap
-// Cada acesso a arr[i].longValue() pode ser cache miss ✗
+Long[] boxed = new Long[1000];
+// [cabeçalho][length][ref0][ref1]...[ref999]  — só as REFERÊNCIAS são contíguas
+// cada ref aponta para um objeto Long em algum lugar do heap
+// ler boxed[i].longValue() é perseguição de ponteiro: o prefetcher não ajuda
 ```
+
+Essa é a diferença que faz `long[]` ser categoricamente mais rápido que `Long[]` para varredura — o custo do boxing é secundário frente ao da indireção.
 
 ---
 
 ## 5. Ferramentas e Instrumentação
 
-### 5.1 JOL — Java Object Layout
+### JOL — Java Object Layout
 
-```bash
-# Adicionar dependência:
+A ferramenta que responde "quais campos estão na mesma linha", e a única resposta confiável para essa pergunta.
+
+```xml
 <dependency>
-    <groupId>org.openjdk.jol</groupId>
-    <artifactId>jol-core</artifactId>
-    <version>0.17</version>
+  <groupId>org.openjdk.jol</groupId>
+  <artifactId>jol-core</artifactId>
+  <version>0.17</version>
 </dependency>
-
-# Inspecionar layout em código:
-System.out.println(ClassLayout.parseClass(EventProcessor.class).toPrintable());
-System.out.println(ClassLayout.parseInstance(new EventProcessor()).toPrintable());
-
-# Ver offset de campos para calcular se estão na mesma cache line:
-# offset < 64 e offset + size > 0 → na primeira cache line (bytes 0–63)
-# offset >= 64 → na segunda cache line (bytes 64–127)
 ```
 
-### 5.2 async-profiler — hardware counters
-
-```bash
-# Cache miss profiling (requer perf_events do kernel):
-./asprof -e cache-misses -d 30 -f cache-misses.html <pid>
-
-# LLC (Last Level Cache) load misses — o mais importante:
-./asprof -e LLC-load-misses -d 30 -f llc-misses.html <pid>
-
-# LLC store misses:
-./asprof -e LLC-store-misses -d 30 -f llc-store-misses.html <pid>
-
-# L1 data cache misses:
-./asprof -e L1-dcache-load-misses -d 30 -f l1-misses.html <pid>
-
-# Branch mispredictions:
-./asprof -e branch-misses -d 30 -f branch-misses.html <pid>
+```java
+System.out.println(ClassLayout.parseClass(EventStats.class).toPrintable());
+System.out.println(ClassLayout.parseInstance(new EventStats()).toPrintable());
 ```
 
-### 5.3 perf stat — contadores globais
+Pela linha de comando, a classe `Main` está no artefato **`jol-cli`** (não no `jol-core`), e em JDK 17+ o JOL precisa de aberturas de módulo para inspecionar tudo:
 
 ```bash
-# Contadores de cache para o processo JVM:
-perf stat -e cache-references,cache-misses,LLC-loads,LLC-load-misses \
+java --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp jol-cli.jar:target/classes \
+     org.openjdk.jol.Main internals lab.EventStats
+
+# E o mesmo com o cabeçalho compacto, para comparar:
+java -XX:+UseCompactObjectHeaders --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp jol-cli.jar:target/classes \
+     org.openjdk.jol.Main internals lab.EventStats
+```
+
+Sem as aberturas o JOL ainda roda, mas degrada para estimativas — e uma estimativa apresentada como layout é pior que nenhuma informação.
+
+### `perf stat` — e por que a taxa relativa não basta
+
+```bash
+perf stat -e instructions,cycles \
+          -e cache-references,cache-misses \
+          -e LLC-loads,LLC-load-misses \
           -e L1-dcache-loads,L1-dcache-load-misses \
-          -e branch-instructions,branch-misses \
-          -p <pid> sleep 10
-
-# Saída esperada (aplicação saudável):
-#  cache-misses: < 1% de cache-references
-#  LLC-load-misses: < 5% de LLC-loads
-#  branch-misses: < 1% de branch-instructions
-
-# Saída indicando problema:
-#  LLC-load-misses: 20%+ → problema de working set ou false sharing
+          -p <pid> -- sleep 10
 ```
 
-### 5.4 numactl — topologia e controle NUMA
+> **Armadilha:** limiares do tipo "abaixo de 1% está saudável" circulam muito e não decidem nada sozinhos. Uma taxa de 20% de miss sobre um milhão de acessos por segundo é irrelevante; 2% sobre dez bilhões é catastrófico. A grandeza que se compara entre workloads é **normalizada por instrução** — MPKI, *misses per kilo-instruction*:
+>
+> ```
+> MPKI = (LLC-load-misses / instructions) × 1000
+> ```
+>
+> Como referência de ordem de grandeza: MPKI abaixo de ~1 costuma indicar um working set confortável; acima de ~10, o programa está limitado por memória. Mas o número que vale é o **seu baseline**: meça a mesma aplicação antes e depois da mudança, com a mesma carga.
+
+Para false sharing especificamente, o sinal mais direto não é o miss em si — é a razão entre throughput com N threads e N vezes o throughput com uma thread. Eficiência abaixo de 0,5 com trabalho supostamente independente é a evidência que inicia a investigação.
+
+### async-profiler com eventos de hardware
 
 ```bash
-# Ver topologia NUMA do sistema:
-numactl --hardware
-# Saída:
-# available: 2 nodes (0-1)
-# node 0 cpus: 0-11
-# node 0 size: 64432 MB
-# node 1 cpus: 12-23
-# node 1 size: 64508 MB
-# node distances:
-#   node  0   1
-#     0:  10  21   ← distância 1.0 local, 2.1× remoto
+./asprof -e cache-misses      -d 30 -f cache.html <pid>
+./asprof -e LLC-load-misses   -d 30 -f llc.html   <pid>
+./asprof -e branch-misses     -d 30 -f branch.html <pid>
 
-# Stats NUMA por processo:
-numastat -p <pid>
-# Mostra: numa_hit, numa_miss, local_node, other_node
-# Problema se other_node > 10% de total
-
-# Rodar JVM restrito a 1 NUMA node:
-numactl --membind=0 --cpunodebind=0 java -jar app.jar
-
-# JVM NUMA-aware (distribui heap):
-java -XX:+UseNUMA -jar app.jar
+# Requer, no host:
+#   sysctl kernel.perf_event_paranoid=1
+#   sysctl kernel.kptr_restrict=0        (para símbolos de kernel)
+# Em container: docker run --cap-add SYS_ADMIN ...
 ```
 
-### 5.5 Overhead das ferramentas
+A saída atribui os misses a stacks Java, o que localiza o trecho responsável. A precisão da atribuição é limitada pela amostragem por interrupção — a Seção 11 discute PEBS, que é mais preciso e mais específico de plataforma.
 
-| Ferramenta | Overhead em produção | Uso recomendado |
-|------------|---------------------|-----------------|
-| JOL (análise estática) | Zero | Desenvolvimento |
-| `perf stat -p <pid>` | < 0,5% CPU | Diagnóstico pontual |
-| async-profiler cache-misses | 1–3% CPU | Diagnóstico pontual |
-| numastat | Zero (lê /proc) | Monitoramento contínuo |
+### `numactl` e `numastat`
+
+```bash
+numactl --hardware
+# available: 2 nodes (0-1)
+# node 0 cpus: 0-11   node 0 size: 64432 MB
+# node 1 cpus: 12-23  node 1 size: 64508 MB
+# node distances:  0: 10 21   ← razão relativa declarada pelo firmware
+
+numastat -p <pid>
+# numa_hit / numa_miss / local_node / other_node
+
+numactl --cpunodebind=0 --membind=0 java -jar app.jar   # confinar
+java -XX:+UseNUMA -jar app.jar                          # distribuir (Parallel/G1)
+```
+
+**Tabela 1.7.2-2 — Custo das ferramentas**
+
+| Ferramenta | Momento de uso | Observação |
+|---|---|---|
+| JOL | Desenvolvimento e revisão | Análise estática; não roda em produção |
+| `perf stat -p` | Diagnóstico pontual | Contadores de hardware; sobrecarga baixa |
+| async-profiler com evento de hardware | Diagnóstico pontual | Sobrecarga proporcional à frequência de amostragem — calibre |
+| `numastat` | Monitoramento contínuo | Leitura de `/proc`; custo desprezível |
+| JMH com `@Group` | Validação de correção | Ambiente de teste; é a prova, não o diagnóstico |
+
+Medir a sobrecarga de cada uma no seu ambiente é parte do Módulo 1.6.1 — não aceite os números de tabela alguma, inclusive esta.
 
 ---
 
 ## 6. Metodologia Prática
 
-### 6.1 Diagnóstico de false sharing — processo passo a passo
+### Diagnóstico de false sharing
 
 ```
-1. SUSPEITAR: throughput com N threads < throughput com 1 thread × N
-   └─ Calcular eficiência: (throughput_N / throughput_1) / N
-      Se eficiência < 0.5: investigar false sharing ou lock contention
+1. SUSPEITAR — o sinal é de escalabilidade, não de latência
+   eficiência = (throughput_N / throughput_1) / N
+   └─ abaixo de 0,5 com trabalho independente → investigar
 
-2. CONFIRMAR VIA HARDWARE COUNTERS:
-   perf stat -e LLC-load-misses -p <pid> sleep 5
-   └─ LLC miss rate > 5-10%: fortemente sugestivo
+2. DESCARTAR as causas mais prováveis primeiro
+   ├── Há lock? ................. contenção, não false sharing (§9, anti-pattern 5)
+   ├── Há true sharing? ......... mesma variável → padding não resolve
+   └── Working set > LLC? ....... problema de capacidade, não de coerência
 
-3. LOCALIZAR VIA PROFILER DE CACHE:
+3. CONFIRMAR com contadores
+   perf stat -e instructions,LLC-load-misses -p <pid> -- sleep 5
+   └─ compare MPKI com o baseline da própria aplicação
+
+4. LOCALIZAR
    ./asprof -e LLC-load-misses -d 30 -f misses.html <pid>
-   └─ Abrir flamegraph: stacks que dominam == suspeitos de false sharing
+   └─ as stacks dominantes apontam a estrutura suspeita
 
-4. CONFIRMAR VIA JOL:
-   ClassLayout.parseClass(SuspectedClass.class).toPrintable()
-   └─ Verificar se campos hot estão no mesmo range de 64 bytes
+5. PROVAR o layout — sem isto é palpite
+   ClassLayout.parseClass(Suspeita.class).toPrintable()
+   └─ os campos quentes caem dentro dos mesmos 64 bytes?
 
-5. CORRIGIR com @Contended ou LongAdder
-
-6. VALIDAR via JMH antes/depois:
-   @Group("before") e @Group("after") com GroupThreads(N)
+6. CORRIGIR (ver matriz abaixo) e MEDIR de novo com o mesmo benchmark
 ```
 
-### 6.2 Diagnóstico de problema NUMA
+### Escolhendo a correção
+
+**Tabela 1.7.2-3 — Matriz de decisão**
+
+| Situação | Correção | Por quê |
+|---|---|---|
+| Contadores por thread ou por partição | `LongAdder` (ou `LongAdder[]`) | Já resolve por dentro, sem API interna nem flags |
+| Campos quentes em objeto de vida longa, criado raramente | `@Contended` ou padding manual | O custo de memória é pago uma vez |
+| Campos quentes em objeto alocado no caminho quente | **Não** aplicar padding | Padding multiplica o footprint e a pressão de GC — repense a estrutura |
+| Array com um slot por thread | Espaçar os índices (padding de índice) | Não depende de API interna e sobrevive à movimentação pelo GC |
+| Mesma variável escrita por todos | Nenhuma das acima | É true sharing: agregue localmente ou particione |
+| Campos quentes e frios misturados | Separar em objetos distintos | Melhora densidade de cache além de resolver o conflito |
+
+### Diagnóstico NUMA
 
 ```
-1. VERIFICAR topologia: numactl --hardware
-   └─ Há múltiplos nodes? Se não, NUMA não é problema.
-
-2. MEDIR distribuição de memória: numastat -p <pid>
-   └─ other_node > 10%: memória sendo alocada no node errado
-
-3. VERIFICAR binding do processo: taskset -p <pid>
-   └─ Processo pode rodar em qualquer core? → pode migrar entre nodes
-
-4. DECIDIR estratégia:
-   a) UseNUMA: JVM aloca TLABs por NUMA node — melhor para workloads onde
-      objetos são criados e consumidos pela mesma thread
-   b) numactl --membind=0 --cpunodebind=0: forçar node único —
-      melhor quando o processo cabe em um node e você quer latência determinística
-
-5. VALIDAR: numastat -p <pid> antes e depois
-```
-
-### 6.3 Fluxo de decisão para @Contended
-
-```
-Campo é escrito por múltiplos threads?
-├── Não → @Contended desnecessário (leitura não causa invalidação)
-└── Sim → Objeto é alocado frequentemente (em hot path)?
-           ├── Sim → NÃO use @Contended (padding 128 bytes aumenta pressão de GC)
-           │         → Use LongAdder, ConcurrentHashMap.compute, ou re-arquitetar
-           └── Não → Campo está na mesma cache line que outros campos hot?
-                      ├── Não → @Contended desnecessário
-                      └── Sim → APLICAR @Contended (ou padding manual)
-                                Não esquecer: -XX:-RestrictContended para código de usuário
+1. numactl --hardware  → há mais de um nó? Se não, encerre: NUMA não é o problema.
+2. numastat -p <pid>   → other_node acima de ~10% do total merece atenção
+3. Qual coletor? ....... UseNUMA só é implementado por Parallel e G1 (JEP 345)
+4. Decidir:
+   ├── O processo cabe em um nó? → numactl --cpunodebind --membind
+   │   (latência mais determinística; abre mão de metade da banda de memória)
+   └── Não cabe? → -XX:+UseNUMA, se o coletor suportar
+5. Validar: numastat antes e depois, e -Xlog:gc+heap+numa
 ```
 
 ---
 
 ## 7. Hands-on / Laboratório
 
-### Cenário
+### Objetivo
 
-Um serviço de processamento de eventos usa uma classe de estatísticas global com múltiplos contadores. Cada worker thread incrementa o contador de sua partição. O sistema tem 8 partições, 8 threads, 8 contadores. O throughput não escala além de 2–3 threads.
+Ver o layout real dos seus objetos, medir o custo do false sharing na sua máquina, e comprovar que a correção funciona — com o piso analítico calculado antes de rodar.
 
-### ❌ Código com problema (false sharing)
+### Ambiente
+
+```
+JDK:      OpenJDK 25 (Temurin 25 ou equivalente)
+Build:    Maven 3.9+
+CPU:      mínimo 4 núcleos FÍSICOS (hyperthreads no mesmo núcleo
+          compartilham L1 e mascaram o efeito)
+RAM:      mínimo 2 GB disponíveis
+Tempo:    ~12 min de execução + 60 min de análise
+```
+
+Reaproveite o `pom.xml` do laboratório 1.1.1 e acrescente o JOL:
+
+```xml
+<dependency>
+  <groupId>org.openjdk.jol</groupId>
+  <artifactId>jol-core</artifactId>
+  <version>0.17</version>
+</dependency>
+```
+
+### Parte 1 — O layout real
+
+**Listing 1.7.2-1 — `src/main/java/lab/EventStats.java`**
 
 ```java
-package com.example.cache;
+package lab;
 
-// Todos os 8 contadores na mesma (ou poucas) cache lines
 public class EventStats {
-    // Sem @Contended: header(12) + 8 longs × 8 bytes = 76 bytes
-    // Cabe em 2 cache lines — mas os primeiros 6 estão na MESMA linha!
-    public volatile long p0count = 0;  // offset 12
-    public volatile long p1count = 0;  // offset 20
-    public volatile long p2count = 0;  // offset 28
-    public volatile long p3count = 0;  // offset 36
-    public volatile long p4count = 0;  // offset 44
-    public volatile long p5count = 0;  // offset 52
-    public volatile long p6count = 0;  // offset 60 — ainda na linha 0 (0–63)!
-    public volatile long p7count = 0;  // offset 68 — linha 1 (64–127)
-    // p0-p6 compartilham a cache line 0 → 7 threads em falso conflito constante
+    public volatile long p0, p1, p2, p3, p4, p5, p6, p7;
 }
+```
 
-// Worker thread (simplificado):
-public class PartitionWorker implements Runnable {
-    private final EventStats stats;
-    private final int partition;
-    private volatile boolean running = true;
+**Listing 1.7.2-2 — `src/main/java/lab/LayoutDump.java`**
 
-    public PartitionWorker(EventStats stats, int partition) {
-        this.stats = stats;
-        this.partition = partition;
-    }
+```java
+package lab;
 
-    @Override
-    public void run() {
-        // Simula processamento de eventos
-        while (running) {
-            processEvent();
-            incrementCounter();
-        }
-    }
+import org.openjdk.jol.info.ClassLayout;
+import org.openjdk.jol.vm.VM;
 
-    private void processEvent() {
-        // trabalho real aqui (omitido)
-    }
-
-    private void incrementCounter() {
-        switch (partition) {
-            case 0 -> stats.p0count++;
-            case 1 -> stats.p1count++;
-            // ... etc.
-        }
+public class LayoutDump {
+    public static void main(String[] args) {
+        System.out.println(VM.current().details());
+        System.out.println(ClassLayout.parseClass(EventStats.class).toPrintable());
     }
 }
 ```
 
-**Benchmark JMH do código ruim:**
+```bash
+mvn -q clean package
+
+java --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp target/benchmarks.jar lab.LayoutDump
+
+java -XX:+UseCompactObjectHeaders --add-opens java.base/java.lang=ALL-UNNAMED \
+     -cp target/benchmarks.jar lab.LayoutDump
+```
+
+> **Medido:** anote os offsets das duas execuções e calcule, para cada uma, quais campos caem em `offset / 64 == 0`. Com o cabeçalho default de 12 bytes, você deve encontrar `p0` no offset **16** (não 12 — `long` é alinhado a 8) e **seis** contadores na primeira linha. Com `-XX:+UseCompactObjectHeaders`, `p0` no offset 8 e **sete** contadores na primeira linha. Essa comparação é o exercício central da Parte 1: o cabeçalho menor economiza memória e **agrava** o conflito.
+
+### Parte 2 — Medindo o custo
+
+O benchmark evita `@Contended` de propósito: padding por índice de array produz o mesmo efeito, não depende de API interna e não exige flag alguma.
+
+**Listing 1.7.2-3 — `src/main/java/lab/FalseSharingBenchmark.java`**
 
 ```java
+package lab;
+
+import org.openjdk.jmh.annotations.*;
+import org.openjdk.jmh.infra.ThreadParams;
+
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
+
 @BenchmarkMode(Mode.Throughput)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
 @Warmup(iterations = 5, time = 2)
 @Measurement(iterations = 10, time = 2)
-@Fork(value = 3, jvmArgs = {"-Xms128m", "-Xmx128m"})
-@State(Scope.Group)
-public class EventStatsBenchmark {
+@Fork(value = 3, jvmArgs = {"-Xms256m", "-Xmx256m"})
+@Threads(8)
+@State(Scope.Benchmark)
+public class FalseSharingBenchmark {
 
-    EventStats stats = new EventStats();
+    static final int THREADS = 8;
+    /** 16 longs = 128 bytes: cobre linha de 64 e o prefetcher de linha adjacente. */
+    static final int PAD = 16;
 
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t0() { stats.p0count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t1() { stats.p1count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t2() { stats.p2count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t3() { stats.p3count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t4() { stats.p4count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t5() { stats.p5count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t6() { stats.p6count++; }
-    @Benchmark @Group("concurrent") @GroupThreads(1) public void t7() { stats.p7count++; }
+    long[] adjacentes;   // um long por thread — todos em 1 ou 2 linhas
+    long[] espacados;    // um long por thread, 128 bytes de distância
+    LongAdder[] adders;
+
+    @Setup
+    public void setup() {
+        adjacentes = new long[THREADS];
+        espacados  = new long[THREADS * PAD];
+        adders     = new LongAdder[THREADS];
+        for (int i = 0; i < THREADS; i++) adders[i] = new LongAdder();
+    }
+
+    @Benchmark
+    public void a_adjacente(ThreadParams tp) {
+        adjacentes[tp.getThreadIndex()]++;
+    }
+
+    @Benchmark
+    public void b_espacado(ThreadParams tp) {
+        espacados[tp.getThreadIndex() * PAD]++;
+    }
+
+    @Benchmark
+    public void c_longAdder(ThreadParams tp) {
+        adders[tp.getThreadIndex()].increment();
+    }
 }
 ```
 
-**Resultado esperado (com false sharing):**
+```bash
+java -jar target/benchmarks.jar FalseSharingBenchmark -rf json -rff resultados.json
 
-```
-EventStatsBenchmark.concurrent   thrpt   30   42.851 ± 3.2  ops/µs
-# ~42M ops/s total, ~5M ops/s por thread — muito abaixo do esperado
-```
-
-### ✅ Código corrigido
-
-```java
-package com.example.cache;
-
-import jdk.internal.vm.annotation.Contended;
-
-// Opção A: @Contended em cada campo
-public class EventStatsContended {
-    @Contended public volatile long p0count = 0;
-    @Contended public volatile long p1count = 0;
-    @Contended public volatile long p2count = 0;
-    @Contended public volatile long p3count = 0;
-    @Contended public volatile long p4count = 0;
-    @Contended public volatile long p5count = 0;
-    @Contended public volatile long p6count = 0;
-    @Contended public volatile long p7count = 0;
-    // Cada campo isolado em sua própria cache line (128 bytes de padding)
-    // Tamanho total: 8 × (12 header + 128 pad + 8 value + 128 pad) ≈ 2 KB
-    // Trade-off: mais memória, zero falso conflito
-}
-
-// Opção B: LongAdder (solução idiomática — usa @Contended internamente)
-public class EventStatsAdder {
-    private final LongAdder[] counters = new LongAdder[8];
-
-    public EventStatsAdder() {
-        for (int i = 0; i < 8; i++) {
-            counters[i] = new LongAdder();
-        }
-    }
-
-    public void increment(int partition) {
-        counters[partition].increment();
-    }
-
-    public long getCount(int partition) {
-        return counters[partition].sum();
-    }
-    // LongAdder usa Cell[] com @Contended — zero false sharing garantido
-}
-
-// Opção C: padding manual explícito (para código sem acesso a @Contended interno)
-public class EventStatsManualPad {
-    // Cada PaddedCounter ocupa ≥ 128 bytes → cache lines separadas
-    static class PaddedCounter {
-        long p0, p1, p2, p3, p4, p5, p6, p7; // 64 bytes antes
-        volatile long value = 0;               // 8 bytes
-        long q0, q1, q2, q3, q4, q5, q6, q7; // 64 bytes depois
-        // Total: 136 bytes → > 2 cache lines → isolamento garantido
-    }
-
-    private final PaddedCounter[] counters = new PaddedCounter[8];
-
-    public EventStatsManualPad() {
-        for (int i = 0; i < 8; i++) counters[i] = new PaddedCounter();
-    }
-
-    public void increment(int p) { counters[p].value++; }
-    public long getCount(int p) { return counters[p].value; }
-}
+# Para ver a causa e não apenas o efeito:
+java -jar target/benchmarks.jar FalseSharingBenchmark.a_adjacente -prof perfnorm
+java -jar target/benchmarks.jar FalseSharingBenchmark.b_espacado  -prof perfnorm
 ```
 
-**Resultado esperado após correção:**
+**Antes de executar, calcule o piso.** Um incremento de `long` em L1, sem contenção, custa poucos ciclos; com oito threads em núcleos distintos, o throughput agregado do caso `b_espacado` deve ser aproximadamente oito vezes o de uma thread. O caso `a_adjacente` não pode superar a taxa de transferência da linha entre núcleos, que é ordens de grandeza menor.
 
+> **Medido:** os números são os que **você** vai obter. O que observar: (i) `b_espacado` supera `a_adjacente` por uma a duas ordens de grandeza — se a diferença for pequena, verifique se as 8 threads estão em núcleos físicos distintos; (ii) `c_longAdder` fica próximo de `b_espacado`, porque as `Cell` do `LongAdder` já são padded por dentro; (iii) no `-prof perfnorm`, `a_adjacente` mostra `L1-dcache-load-misses` por operação muito mais alto — é a assinatura direta do ping-pong de linha. Repita com `-t 2` e `-t 4` e monte a curva de eficiência: o caso adjacente **piora** com mais threads, e é esse formato, não o valor absoluto, que caracteriza false sharing.
+
+### Parte 3 — Confirmando na fonte
+
+```bash
+# Compare o MPKI dos dois casos:
+java -jar target/benchmarks.jar FalseSharingBenchmark -prof perfnorm \
+  | grep -E "instructions|L1-dcache-load-misses|LLC-load-misses"
 ```
-EventStatsBenchmark (before): 42.851 ± 3.2 ops/µs  (false sharing)
-EventStatsBenchmark (@Contended): 489.3 ± 8.7 ops/µs  (11,4× mais rápido)
-EventStatsBenchmark (LongAdder): 712.4 ± 12.1 ops/µs  (16,6× mais rápido, pois 
-                                                         LongAdder é lock-free e sem volatile write global)
-```
 
-### Análise comparativa
+### Critério de sucesso
 
-| Aspecto | Sem padding | @Contended | LongAdder |
-|---------|------------|------------|-----------|
-| Throughput (8 threads) | ~42M ops/µs | ~489M ops/µs | ~712M ops/µs |
-| Memória por objeto | ~76 bytes | ~2 KB | ~400 bytes |
-| Complexidade de uso | Nenhuma | Requer flag JVM | API simples |
-| Escala com threads | Não escala | Escala linear | Escala linear |
-| Contagem exata | Sim | Sim | Aproximada (sum()) |
+- [ ] Você tem a saída do JOL para `EventStats` nos dois modos de cabeçalho e identificou corretamente quantos contadores caem na primeira linha em cada um.
+- [ ] `b_espacado` é ao menos uma ordem de grandeza mais rápido que `a_adjacente` na sua máquina.
+- [ ] `c_longAdder` fica na mesma ordem de grandeza de `b_espacado`.
+- [ ] A curva com 2, 4 e 8 threads mostra o caso adjacente **degradando** com mais threads.
+- [ ] O `perfnorm` mostra diferença de misses por operação coerente com a diferença de throughput.
+- [ ] Você consegue explicar por que aumentar `PAD` de 8 para 16 muda o resultado em x86 (dica: prefetcher de linha adjacente).
 
 ---
 
 ## 8. Casos Reais
 
-### Caso 1: Regressão de 4× em sistema de métricas de alta frequência
+> **Casos compostos para fins didáticos, baseados em padrões recorrentes.** Os números são ilustrativos da forma do problema, não medições colhidas.
 
-**Problema:** Após refatoração de uma classe de métricas em um sistema de trading, o throughput de processamento de eventos caiu de 2M eventos/s para 480K eventos/s.
+### Caso 1 — Dois contadores novos e um quarto do throughput
 
-**Sintomas:**
-- CPU usage aumentou de 40% para 95% para o mesmo volume de dados
-- `perf stat` mostrou LLC-load-miss rate de 22% (baseline era 2%)
-- Profiler CPU-on mostrou tempo concentrado em operações de incremento de contador (que deveriam ser triviais)
-- Escalar de 4 para 8 threads piorou o throughput ao invés de melhorar
+**Sintoma.** Após uma refatoração puramente aditiva na classe de métricas de um sistema de processamento de eventos, o throughput caiu por um fator próximo de quatro. A CPU subiu de moderada para quase saturada com o mesmo volume de entrada. Aumentar as threads de quatro para oito **piorou**.
 
-**Diagnóstico:**
-```bash
-# LLC misses via perf:
-perf stat -e LLC-load-misses,LLC-loads -p <jvm_pid> sleep 5
-# LLC-load-misses: 892M  (22% miss rate)  ← anormal
+**O que a evidência mostrou.** O `perf stat` trouxe uma taxa de miss de LLC muito acima do baseline da própria aplicação — a comparação com o baseline anterior foi o que tornou o número interpretável. O flame graph com `LLC-load-misses` concentrou-se nas stacks de atualização de métrica. O JOL fechou o caso: os contadores quentes ocupavam offsets dentro dos mesmos 64 bytes.
 
-# JOL para identificar layout:
-java -cp jol-core.jar org.openjdk.jol.Main internals com.trade.Metrics
-# Saída mostrou 6 contadores hot no offset 12–60 — mesma cache line
-```
+**Causa raiz.** A refatoração acrescentou dois `long` ao lado de dois já existentes. Com seis contadores quentes agora dentro da primeira linha de cache do objeto, e uma thread escrevendo em cada, o MESI invalidava a linha a cada escrita. O sinal de que era coerência e não capacidade foi a degradação **com mais threads**: um problema de working set não piora ao adicionar paralelismo — um de coerência sim, porque cada núcleo a mais é mais um participante no ping-pong.
 
-**Root cause:**
-Refatoração adicionou um `errorRateCounter` e `retryCounter` ao lado dos contadores existentes de `eventsProcessed` e `eventsDropped`. A classe resultante tinha 6 contadores volatiles em 60 bytes — todos na mesma cache line. Com 6 worker threads escrevendo contadores distintos, o MESI protocol provocava invalidação constante.
+**Correção.** Os contadores viraram um `LongAdder[]`, um por partição de trabalho. A escolha evitou depender de `@Contended` — que exigiria `--add-exports` e `-XX:-RestrictContended` no build e no runtime — e resolveu o mesmo problema, já que as `Cell` internas do `LongAdder` são padded por construção.
 
-**Solução:**
-```java
-// Antes (causando false sharing):
-volatile long eventsProcessed;
-volatile long eventsDropped;
-volatile long errorRateCounter;   // adicionado na refatoração
-volatile long retryCounter;        // adicionado na refatoração
+**Lição metodológica.** A mudança que causou o incidente era invisível em revisão de código: dois campos a mais, sem lógica nova. O que teria pego é a verificação que o checklist da Seção 10 propõe — **rodar o JOL ao acrescentar campos a uma classe compartilhada entre threads**. Custa segundos e é a única forma de ver o que a linguagem esconde.
 
-// Depois (@Contended em campos hot):
-@Contended volatile long eventsProcessed;
-@Contended volatile long eventsDropped;
-@Contended volatile long errorRateCounter;
-@Contended volatile long retryCounter;
-// Flag adicionada: -XX:-RestrictContended
-```
+### Caso 2 — Escala que invertia depois de doze threads
 
-**Impacto:** Throughput voltou a 1.95M eventos/s (97% da baseline original). LLC miss rate voltou a 1.8%.
+**Sintoma.** Um serviço de indexação escalava linearmente até doze threads e degradava depois. Com vinte e quatro threads, o throughput era menor do que com dezesseis.
 
----
+**O que a evidência mostrou.** `numactl --hardware` revelou dois nós NUMA, com os núcleos 0–11 no nó 0 e 12–23 no nó 1 — o joelho da curva coincidia exatamente com o limite do primeiro nó. `numastat -p <pid>` mostrou proporção alta de `other_node`. A distribuição bimodal da latência (p99 muito distante da p50) reforçava: parte das requisições pagava acesso remoto, parte não.
 
-### Caso 2: Escala não-linear em servidor dual-socket
+**Causa raiz.** O heap fora alocado majoritariamente no nó em que o processo iniciou. Enquanto o trabalho coube nos núcleos daquele nó, todos os acessos eram locais. Ao ultrapassar doze threads, o escalonador passou a usar núcleos do nó 1, cujos acessos ao heap atravessavam a interconexão — com latência de duas a três vezes maior e competindo por uma banda menor.
 
-**Problema:** Um serviço de search indexing tinha performance linear até 12 threads e depois começou a degradar. Com 24 threads, throughput era 30% menor que com 16.
+**Correção.** Duas opções foram medidas em vez de discutidas. **(a)** `-XX:+UseNUMA`, depois de confirmar que o coletor em uso era o G1 e que a versão do JDK era posterior ao 14 (JEP 345) — sem essa verificação, a flag seria aceita e não faria nada. **(b)** Confinar o processo a um nó com `numactl --cpunodebind=0 --membind=0` e rodar duas instâncias, uma por nó. A opção (b) venceu neste caso: latência mais determinística e melhor uso da banda local, ao custo de operar dois processos.
 
-**Sintomas:**
-- `numastat -p <pid>` mostrou: `numa_hit=48M, numa_miss=31M` — 39% de NUMA misses
-- Latência do percentil 99th 3× maior que 50th (indicando bimodalidade — algumas ops muito mais lentas)
-- `numactl --hardware` confirmou 2 NUMA nodes (cores 0–11 no node 0, 12–23 no node 1)
-
-**Diagnóstico:**
-```bash
-numastat -p $(pgrep -f java)
-# per-node stats mostraram heap quase todo no Node 0
-# mas threads do Node 1 (cores 12–23) acessavam tudo via UPI
-```
-
-**Root cause:**
-A JVM alocava todo o heap no NUMA node onde o processo foi iniciado (node 0). Com `-XX:+UseNUMA` desativado (default), todas as threads — incluindo as 12 threads rodando nos cores 12–23 do node 1 — acessavam memória no node 0 com latência remota (~250ns vs ~80ns local).
-
-**Solução:**
-```bash
-# Solução 1: EnableNUMA para distribuir o heap:
-java -XX:+UseNUMA -jar service.jar
-
-# Solução 2 (se processo cabe em 1 node): bind ao node 0 apenas:
-numactl --membind=0 --cpunodebind=0-11 java -jar service.jar
-```
-
-**Impacto:** Com `-XX:+UseNUMA` e scaling para 24 threads: throughput de 24 threads ficou 92% da expectativa linear (vs. 60% antes). `numastat` depois: `numa_hit=71M, numa_miss=8M` (11% NUMA miss rate, vs. 39% antes).
+**Lição metodológica.** O joelho da curva de escalabilidade coincidindo com um limite de topologia física é evidência forte, e barata de obter. Antes de investigar contenção de lock ou de estrutura de dados, compare o ponto de inflexão com `numactl --hardware` e com o número de núcleos físicos — o hardware frequentemente já respondeu.
 
 ---
 
 ## 9. Anti-patterns
 
-### Anti-pattern 1: Assumir que `volatile` é barato
+### 1. Achar que `volatile` "faz flush da cache"
 
 ```java
-// RUIM: volatile em campo de leitura/escrita frequente por N threads
 class Config {
-    volatile long requestCount = 0;  // escrito por cada request thread
-    volatile double avgLatency = 0;  // calculado a cada request
-    volatile int activeConnections = 0;
-}
-
-// Por quê é ruim:
-// - volatile garante que cada leitura vai à memória (sem cache de registrador)
-// - volatile escrita força memory fence + cache line flush para todos os cores
-// - 3 campos volatiles na mesma linha → false sharing triple
-// - Overhead não é apenas MESI mas também barreira de memória em cada acesso
-
-// BOM: separar campos hot em estruturas dedicadas ou usar LongAdder
-class Config {
-    @Contended volatile long requestCount = 0;
-    @Contended volatile double avgLatency = 0;
-    @Contended volatile int activeConnections = 0;
+    volatile long requestCount;      // escrito por todas as threads de request
+    volatile double avgLatency;
+    volatile int activeConnections;
 }
 ```
 
-### Anti-pattern 2: Arrays de objetos onde arrays primitivos seriam suficientes
+Há dois problemas, e o segundo costuma vir acompanhado de uma explicação errada.
+
+O problema real de layout: três campos quentes, escritos por muitas threads, dentro da mesma linha — false sharing triplo, agravado por `volatile` tornar cada escrita obrigatoriamente visível.
+
+> **Armadilha:** a explicação frequentemente dada — "a escrita `volatile` faz flush da cache para todos os núcleos" — está errada. Uma escrita `volatile` **não faz flush de cache nenhuma**: ela impede reordenamento e drena o *store buffer* local. A propagação é feita pelo protocolo de coerência, que **invalida** as cópias nos outros núcleos. E a leitura `volatile` não "vai à memória principal": ela é servida pelo L1 se a linha estiver válida — o que se proíbe é manter o valor em registrador. A distinção importa porque leva a correções diferentes: contra o custo de coerência, separar os dados; contra o custo de barreira, reduzir o número de acessos ordenados (Módulo 1.5.1, Seção 11).
+
+A correção aqui é separar em objetos distintos ou usar `LongAdder` para os contadores — e revisar se os três campos precisam mesmo ser `volatile`.
+
+### 2. Array de objetos onde um array primitivo bastaria
 
 ```java
-// RUIM: array de Long boxed — pointer chasing em cada acesso
-Long[] prices = new Long[1_000_000];
-double sum = 0;
-for (Long p : prices) sum += p;  // 1M objetos espalhados no heap, cada um um cache miss
+// Ruim: cada acesso é perseguição de ponteiro
+Long[] precos = new Long[1_000_000];
+long soma = 0;
+for (Long p : precos) soma += p;
 
-// BOM: array primitivo — contíguo, prefetchado, sem boxing overhead
-long[] prices = new long[1_000_000];
-double sum = 0;
-for (long p : prices) sum += p;  // prefetcher lê 8 elementos por cache line fetch
-// ~5–10× mais rápido para arrays grandes
+// Bom: contíguo, prefetchável, sem indireção
+long[] precos = new long[1_000_000];
+long soma = 0;
+for (long p : precos) soma += p;
 ```
 
-### Anti-pattern 3: Adicionar contadores ao lado de dados hot sem medir
+A diferença não é apenas o boxing: é que o array de objetos guarda **referências**, e os objetos apontados estão espalhados pelo heap. O prefetcher não tem como antecipar o próximo endereço, porque ele só é conhecido depois que a referência chega.
+
+### 3. Acrescentar campos a classes compartilhadas sem olhar o layout
 
 ```java
-// PERIGOSO: campo de métricas adicionado ao lado de dados de estado
 class ConnectionPool {
-    // Estado core — atualizado por threads de aplicação:
-    volatile int available;  // offset 12
-    volatile int inUse;      // offset 16
-
-    // Métrica adicionada por "conveniência":
-    volatile long totalBorrows;  // offset 20 → MESMA cache line que available/inUse!
-    // Cada empréstimo de conexão agora invalida os campos de estado
+    volatile int available;      // estado, escrito pelas threads de aplicação
+    volatile int inUse;
+    volatile long totalBorrows;  // métrica acrescentada "por conveniência"
+    // os três dentro dos mesmos 64 bytes: cada empréstimo invalida o estado
 }
-
-// CORRETO: separar métricas de estado operacional
-class ConnectionPool {
-    @Contended volatile int available;
-    @Contended volatile int inUse;
-    @Contended volatile long totalBorrows;  // isolado
-}
-// OU: mover totalBorrows para um objeto de métricas separado
 ```
 
-### Anti-pattern 4: Usar `-XX:+UseNUMA` em VMs sem NUMA real
+A correção depende do caso (Tabela 1.7.2-3): mover a métrica para um objeto separado é quase sempre melhor que aplicar padding, porque resolve o conflito **e** melhora a densidade de cache do estado quente. E, seja qual for a escolha, confirme com o JOL — não com aritmética mental.
+
+### 4. `-XX:+UseNUMA` sem verificar topologia nem coletor
 
 ```bash
-# RUIM em ambiente de VM plana (single socket emulado):
 java -XX:+UseNUMA -jar app.jar
-
-# Por quê é ruim:
-# - Fragmenta o TLAB por "NUMA node" mesmo sem nodes reais
-# - Pode causar alocação menos eficiente sem benefício de localidade
-# - Overhead de manutenção de TLABs por node sem redução de latência
-
-# Verificar antes de usar:
-numactl --hardware
-# Se mostrar apenas "1 node": -XX:+UseNUMA é neutro na melhor hipótese,
-# prejudicial na pior.
 ```
 
-### Anti-pattern 5: Confundir false sharing com lock contention
+Duas verificações antes:
 
+```bash
+numactl --hardware        # se houver apenas 1 nó, a flag não tem o que fazer
+# e o coletor: UseNUMA é implementado por Parallel GC e por G1 (JEP 345, JDK 14,
+# só Linux). Com Serial, ZGC ou Shenandoah, é aceita e não produz o efeito.
 ```
-False sharing:                         Lock contention:
-- Nenhum synchronized/lock             - Lock explícito (synchronized/ReentrantLock)
-- Código "funciona corretamente"        - Código correto mas serializado
-- perf: alto LLC-load-miss rate         - perf: alto context-switch rate
-- profiler: tempo na instrução de inc   - profiler: Thread.park / monitorenter
-- Solução: padding/separação física     - Solução: reduzir escopo do lock / lock-free
-```
+
+Em máquina virtual com um único nó apresentado ao convidado, a flag fragmenta a alocação de TLAB sem nenhum ganho de localidade. É o padrão de "flag que é aceita em silêncio e não faz nada" — a pior classe de configuração, porque produz a sensação de ter resolvido.
+
+### 5. Confundir false sharing com contenção de lock
+
+**Tabela 1.7.2-4 — Como distinguir**
+
+| | False sharing | Contenção de lock |
+|---|---|---|
+| Sincronização no código | Nenhuma | `synchronized` / `Lock` explícito |
+| Corretude | Correto e determinístico | Correto, porém serializado |
+| Sinal em `perf` | Misses de cache e coerência altos | Trocas de contexto e `futex` altos |
+| Sinal no profiler | Tempo na instrução de acesso | Tempo em `park` / `monitorenter` |
+| Sinal no JFR | **Nenhum** | `jdk.JavaMonitorEnter`, `jdk.ThreadPark` |
+| Correção | Separar fisicamente os dados | Reduzir escopo do lock, particionar, lock-free |
+
+A linha do JFR é a mais útil na prática: **false sharing não gera evento nenhum**. Um sistema com throughput arruinado por coerência de cache aparece perfeitamente saudável em qualquer ferramenta que meça bloqueio.
 
 ---
 
 ## 10. Checklist Operacional
 
-**Antes de adicionar campos a classes compartilhadas entre threads:**
-- [ ] Inspecionar layout com JOL antes de commitar
-- [ ] Verificar se novos campos ficam na mesma cache line que campos hot existentes
-- [ ] Campos escritos por múltiplas threads → candidatos a `@Contended` ou separação em objeto próprio
-- [ ] Preferir `LongAdder` sobre `AtomicLong` para contadores com alta contenção
-- [ ] Considerar arrays primitivos em vez de boxed para coleções hot
+### Ao acrescentar campos a uma classe compartilhada entre threads
 
-**Ao suspeitar de false sharing:**
-- [ ] Medir throughput com 1 thread vs. N threads — escala linear esperada?
-- [ ] `perf stat -e LLC-load-misses -p <pid>` — miss rate > 5%?
-- [ ] async-profiler com `-e LLC-load-misses` para localizar call stack
-- [ ] JOL na classe suspeita — campos hot no mesmo range de 64 bytes?
-- [ ] Validar hipótese com JMH (@Group com GroupThreads antes/depois)
+- [ ] Rodou `ClassLayout.parseClass(...)` **antes** de commitar?
+- [ ] Os campos novos caem dentro dos mesmos 64 bytes de campos quentes existentes?
+- [ ] Campos escritos por threads diferentes estão fisicamente separados?
+- [ ] Métricas e estado operacional estão em objetos distintos?
+- [ ] Contadores com contenção usam `LongAdder` em vez de `AtomicLong`?
+- [ ] Se usou `@Contended`: as duas flags estão no build **e** no runtime (`--add-exports` e `-XX:-RestrictContended`)?
+- [ ] Se o objeto é alocado no caminho quente, você verificou que o padding não está multiplicando a pressão de GC?
 
-**Para sistemas com NUMA (multi-socket):**
-- [ ] `numactl --hardware` — quantos nodes reais existem?
-- [ ] `numastat -p <pid>` — other_node < 10% de total?
-- [ ] Avaliar `-XX:+UseNUMA` para workloads onde objetos são criados e consumidos pela mesma thread
-- [ ] Para workloads que cabem em 1 node: avaliar `numactl --membind=0 --cpunodebind=0-N`
-- [ ] Após mudança NUMA: re-medir `numastat` para confirmar melhora
+### Ao suspeitar de false sharing
 
-**Para layout de dados em hot paths:**
-- [ ] Arrays primitivos em vez de arrays de objetos onde possível
-- [ ] Structs de arrays (SoA) em vez de arrays de structs (AoS) para acessos vetorizados
-- [ ] Objetos < 64 bytes para caber em uma cache line (use JOL para verificar)
-- [ ] Prefira iteração sequencial sobre aleatória em coleções grandes
+- [ ] Mediu a eficiência de escala — `(thr_N / thr_1) / N` — e ela está abaixo de 0,5?
+- [ ] O throughput **piora** ao adicionar threads? (Assinatura de coerência; capacidade não faz isso.)
+- [ ] Descartou lock e true sharing antes de investigar layout?
+- [ ] Comparou MPKI com o **baseline da própria aplicação**, e não com um limiar genérico?
+- [ ] Localizou a stack com `asprof -e LLC-load-misses`?
+- [ ] Provou o layout com JOL, em vez de calcular offsets de cabeça?
+- [ ] Validou a correção com JMH, sob o mesmo número de threads?
+
+### Em sistemas multi-socket
+
+- [ ] `numactl --hardware` confirma mais de um nó?
+- [ ] O joelho da curva de escalabilidade coincide com o limite de núcleos de um nó?
+- [ ] `numastat -p <pid>` mostra `other_node` abaixo de ~10%?
+- [ ] O coletor em uso suporta `-XX:+UseNUMA` (Parallel ou G1)?
+- [ ] Avaliou confinar com `numactl` como alternativa a distribuir?
+- [ ] Mediu `numastat` antes e depois da mudança?
+
+### Para layout de dados em caminho quente
+
+- [ ] Arrays primitivos em vez de arrays de objetos onde possível?
+- [ ] Varredura sequencial em vez de aleatória em coleções grandes?
+- [ ] Campos quentes e frios separados, para não desperdiçar linha?
+- [ ] Working set do laço quente comparado com o tamanho da LLC?
+- [ ] Você lembrou que **o GC move os objetos** e não construiu nenhuma otimização sobre endereço absoluto?
 
 ---
 
-## 11. Deep Dive (Nível Expert)
+## 11. Deep Dive
 
-### 11.1 Hardware Prefetcher — comportamento detalhado
+### Prefetcher: os dois padrões que ele reconhece
 
-O prefetcher de L2 no Intel Core detecta dois padrões:
+**Prefetcher de passo constante** detecta acessos em `A`, `A+S`, `A+2S` e carrega `A+3S` antecipadamente. Funciona para passos regulares dentro de um limite de algumas páginas.
 
-**Stride prefetcher:** detecta acesso A, A+S, A+2S (stride S constante) e pré-carrega A+3S, A+4S antes da solicitação. Funciona para strides de 1 a 2048 bytes.
+**Prefetcher de fluxo** detecta sequências crescentes e carrega as próximas linhas — ideal para varredura pura.
 
-**Stream prefetcher:** detecta sequência de acessos crescentes e pré-carrega as próximas N cache lines. Funciona melhor para streams de dados puros (leitura sequencial).
-
-```java
-// Stride de 64 bytes (1 cache line) — detectado e prefetchado:
-for (int i = 0; i < N; i++) sum += arr[i];  // stride = 8 bytes (long)
-
-// Stride de 512 bytes — detectado mas menos eficiente:
-for (int i = 0; i < N; i += 64) sum += arr[i];  // stride = 512 bytes
-
-// Stride aleatório — não detectado:
-for (int i : randomPermutation) sum += arr[i];  // cada acesso → potencial miss
-
-// Dica para performance: structs de arrays (SoA) em vez de arrays de structs (AoS):
-// AoS: [{x,y,z}, {x,y,z}, ...]  → para acessar apenas x: stride = sizeof(struct)
-// SoA: {x[]}, {y[]}, {z[]}      → para acessar apenas x: stride = 4 bytes ✓
-```
-
-### 11.2 Branch Prediction e branch misprediction
-
-Mispredição de branch custa 15–20 ciclos (flush do pipeline especulativo):
+**Prefetcher de linha adjacente**, em processadores Intel, busca linhas em pares. É a razão do padding de 128 bytes ser o default de `@Contended`, e a razão de `PAD = 8` (64 bytes) produzir resultado pior que `PAD = 16` no laboratório.
 
 ```java
-// Branch difícil de prever (50% de acerto):
-if (value % 2 == 0) doEven(); else doOdd();  // se value aleatório: ~50% misprediction
-
-// Branch fácil (95%+ de acerto na mesma direção):
-if (count < threshold) continue;  // quase sempre true → praticamente sem custo
-
-// Técnica: remover branches com aritmética:
-// Ruim (branch por elemento):
-for (int i = 0; i < N; i++) {
-    if (arr[i] > 0) sum += arr[i];  // branch aleatório
-}
-
-// Melhor (branchless via bitwise):
-for (int i = 0; i < N; i++) {
-    sum += arr[i] & ~(arr[i] >> 31);  // sem branch: se positivo (~0 = -1 = all-ones), inclui; se negativo (~(-1) = 0), zero
-}
-// Diferença: 2-5× mais rápido para arrays com distribuição aleatória de sinais
+for (int i = 0; i < n; i++) s += a[i];        // passo 8 B — ideal
+for (int i = 0; i < n; i += 64) s += a[i];    // passo 512 B — detectado, menos eficaz
+for (int i : permutacaoAleatoria) s += a[i];  // sem padrão — o prefetcher não ajuda
 ```
 
-### 11.3 Write Combining Buffer e Non-Temporal Stores
+Nenhum prefetcher ajuda em perseguição de ponteiro, e a razão é estrutural, não de sofisticação: o endereço do próximo nó só existe **depois** que o nó atual chegou. A dependência é serial por construção.
 
-Para escrita de grandes blocos de memória que **não serão relidos em breve**:
+### Predição de desvio
+
+Uma predição errada custa o esvaziamento do pipeline especulativo — tipicamente 15–20 ciclos em processadores modernos.
 
 ```java
-// JVM não expõe non-temporal stores diretamente
-// Mas: Unsafe.setMemory / copyMemory pode usar instruções MOVNT na JIT para fills grandes
+// Difícil de prever: ~50% de erro se os dados forem aleatórios
+if (valor % 2 == 0) par(); else impar();
 
-// Via Vector API (JDK 17+ incubator, 21+ preview):
-var species = FloatVector.SPECIES_PREFERRED;
-for (int i = 0; i < arr.length; i += species.length()) {
-    FloatVector v = FloatVector.fromArray(species, src, i);
-    v.intoArray(dst, i);  // JIT pode usar MOVAPS/VMOVAPS dependendo de alignment
-}
-// Vetorização: SIMD processa 4-16 floats por instrução → 4-16× bandwidth
+// Fácil: quase sempre na mesma direção, custo próximo de zero
+if (contador < limite) continue;
 ```
 
-### 11.4 Intel PEBS — Precise Event Based Sampling
+A técnica clássica de remover o desvio com aritmética:
 
-Para atribuição precisa de LLC misses a linhas de código (em vez de stacks aproximados):
+```java
+// Com desvio, dados aleatórios:
+for (int i = 0; i < n; i++) if (a[i] > 0) s += a[i];
+
+// Sem desvio: para a[i] >= 0, a[i]>>31 == 0 e ~0 == -1 (todos os bits),
+// então a máscara preserva o valor; para a[i] < 0, ~(-1) == 0 e soma zero.
+for (int i = 0; i < n; i++) s += a[i] & ~(a[i] >> 31);
+```
+
+> **Armadilha:** essa transformação é frequentemente apresentada com um multiplicador fixo de ganho, e **o C2 já converte muitos desvios imprevisíveis em `CMOV`** por conta própria. Na prática o ganho varia de substancial a zero, e a versão manual pode ser **mais lenta** por impedir outras otimizações. Trate como hipótese a ser medida com JMH e `-prof perfasm`: verifique se o assembly gerado pela versão original já contém `cmov` antes de reescrever qualquer coisa.
+
+### PEBS: atribuição precisa de misses
+
+A amostragem por interrupção atribui o evento a uma instrução próxima, não à exata. O PEBS (*Precise Event Based Sampling*) da Intel registra o estado no momento do evento, com precisão de instrução:
 
 ```bash
-# PEBS (Precise Event Based Sampling) — disponível no Linux com perf:
-perf record -e cpu/event=0xd1,umask=0x20,name=MEM_LOAD_RETIRED.L3_MISS/p \
-            --call-graph dwarf -p <pid> sleep 10
+# Prefira o nome simbólico ao encoding cru — o encoding varia por microarquitetura
+perf list | grep -i mem_load_retired
+perf record -e mem_load_retired.l3_miss:pp --call-graph dwarf -p <pid> -- sleep 10
 perf report --stdio
-
-# Mostra linha de código Java (via debug symbols) onde o L3 miss ocorreu
-# Mais preciso que async-profiler para atribuição de cache misses
-
-# Tradução: async-profiler usa async-proft signal; PEBS usa hardware interrupt
-# PEBS: ±1 instrução de precisão; signal-based: ±100-1000 instruções
 ```
 
-### 11.5 Struct-of-Arrays vs. Array-of-Structs para vectorização
+O sufixo `:pp` pede amostragem precisa. Isso é específico de Intel; AMD tem o IBS e aarch64 tem o SPE, com nomes e semântica próprios. Para stacks Java integradas é preciso `-XX:+PreserveFramePointer` e um mapa de símbolos — tema do Módulo 1.6.1.
+
+### SoA e AoS em Java — e por que a analogia com C engana
+
+Em C, um array de structs é memória contígua e faz sentido falar em passo igual a `sizeof(struct)`. **Em Java isso não se aplica a objetos:**
 
 ```java
-// AoS — típico Java OOP (ruim para SIMD):
-class Particle { float x, y, z, mass; }
-Particle[] particles = new Particle[N];
+// "AoS" em Java NÃO é contíguo
+class Particula { float x, y, z, massa; }
+Particula[] ps = new Particula[N];
+// ps guarda N REFERÊNCIAS; cada Particula é um objeto separado no heap,
+// com cabeçalho próprio (12 ou 8 bytes) e alinhamento próprio.
+// Somar todos os x é perseguição de ponteiro, não varredura com passo largo.
 
-// Para calcular soma de x: acessa particles[0].x, particles[1].x, ...
-// stride = sizeof(Particle) = 16 bytes → 4 floats por cache line (16 bytes)
-// mas apenas 1 float útil por linha para x → 75% de bandwidth desperdiçado
-
-// SoA — melhor para SIMD e prefetcher:
+// SoA em Java é contíguo de verdade:
 float[] xs = new float[N];
 float[] ys = new float[N];
 float[] zs = new float[N];
-float[] masses = new float[N];
-
-// Para calcular soma de x: acessa xs[0], xs[1], ... → stride = 4 bytes
-// 16 floats por cache line, todos úteis
-// Vector API pode somar 8–16 floats por instrução AVX-512
+float[] massas = new float[N];
+// Somar xs: passo de 4 bytes, 16 valores úteis por linha, prefetch ideal,
+// e é a forma que a Vector API consegue vetorizar.
 ```
 
-### 11.6 Cache Line Aliasing — efeito em arrays grandes
+> **Armadilha:** dizer que o passo de um `Particula[]` é `sizeof(Particula) = 16 bytes` transporta um raciocínio de C para a JVM, onde ele é falso duas vezes: o array não contém os objetos, e o objeto não tem 16 bytes (tem 32, com cabeçalho e alinhamento). A conclusão prática também muda: o problema do AoS em Java não é "desperdiçar banda", é **indireção**.
 
-Fenômeno em caches N-way set-associative: se dois arrays têm tamanho múltiplo de stride × N_sets, elementos em índices `i` e `j` (com `j = i + stride`) mapeiam para o **mesmo cache set** e competem por espaço:
+> **Pós-baseline / futuro:** o Projeto Valhalla, com *value classes*, pretende permitir arrays achatados em que os objetos ficam realmente embutidos — o que aproximaria o AoS de Java do de C. Não está disponível no baseline; a Vector API, que se beneficiaria disso, segue em **incubação (JEP 508, décimo incubator no JDK 25)** e exige `--add-modules jdk.incubator.vector`.
+
+### Aliasing de conjunto de cache — e por que é difícil explorar em Java
+
+Caches são associativas por conjunto. Endereços cuja diferença é múltipla do produto `tamanho_da_linha × número_de_conjuntos` mapeiam para o **mesmo conjunto** e competem pelas mesmas vias:
 
 ```
-Exemplo com L1 de 32KB, 8-way, 64 sets:
-  Cache set index = (address / 64) % 64
-
-  Se dois arrays de 4KB cada:
-  array1 = new long[512];  // 4096 bytes
-  array2 = new long[512];  // 4096 bytes = array1 + 4096
-  
-  array1[i] e array2[i] mapeiam para o mesmo set → evict um quando acessa o outro
-  → Dobro de misses esperado mesmo que o total caiba no L1
-
-  Mitigação: adicionar pequeno offset entre arrays:
-  long[] padding = new long[1];  // 8 bytes de distância → endereços diferem por 8
-  // ou alocar com separação de 4096+algo bytes
+L1 de 32 KB, 8 vias, linha de 64 B → 32768 / (8 × 64) = 64 conjuntos
+índice do conjunto = (endereço / 64) mod 64
+→ endereços separados por múltiplos de 4096 bytes colidem no mesmo conjunto
 ```
+
+Dois arrays com exatamente 4 KB de distância podem, em varredura simultânea, expulsar um ao outro mesmo cabendo folgadamente na L1 juntos.
+
+> **Armadilha:** em C isso se mitiga controlando o endereço de alocação. **Em Java não existe essa alavanca:** você não escolhe o endereço, e o GC move os objetos — a distância entre dois arrays muda a cada compactação. As mitigações disponíveis são as que sobrevivem à movimentação: alterar o **tamanho** das estruturas (um array de 1024+8 elementos em vez de 1024 muda a relação de passo), intercalar os dados em uma única estrutura, ou fazer *tiling* do laço para reduzir o working set ativo. Conheça o fenômeno para reconhecê-lo em um perfil; não escreva código que dependa de endereços.
 
 ---
 
@@ -1022,92 +873,138 @@ Exemplo com L1 de 32KB, 8-way, 64 sets:
 
 ### Básico
 
-**1.** Uma classe tem os seguintes campos:
+**B1.** Para a classe abaixo, prediga os offsets de cada campo e o tamanho da instância com cabeçalho de 12 bytes. Depois confirme com o JOL. Quantas linhas de cache os campos ocupam? Há risco de false sharing entre `writes` e `reads` se forem atualizados por threads diferentes?
+
 ```java
 class Counters {
-    volatile long writes = 0;
-    volatile long reads = 0;
-    volatile long errors = 0;
-    int bufferSize = 1024;
+    volatile long writes;
+    volatile long reads;
+    volatile long errors;
+    int bufferSize;
 }
 ```
-Use JOL para inspecionar o layout. Quantas cache lines esses campos ocupam? Há risco de false sharing entre `writes` e `reads` se atualizado por threads diferentes?
 
-**2.** Qual é a diferença entre `AtomicLong` e `LongAdder` em termos de cache behavior? Para qual cenário cada um é mais adequado?
+**B2.** Qual a diferença entre `AtomicLong` e `LongAdder` do ponto de vista de coerência de cache? Em que cenário cada um é preferível — e por que a resposta se inverte com o número de threads?
 
-**3.** Explique por que um `ArrayList<Long>` tem pior cache performance que um `long[]` mesmo que ambos contenham os mesmos 1000 valores.
+**B3.** Explique por que `Long[]` tem desempenho de leitura pior que `long[]` com os mesmos mil valores. Cite as **duas** causas e diga qual delas domina para arrays grandes.
 
-**4.** O que significa `numastat -p <pid>` mostrar `numa_miss = 40%`? Que ação você tomaria?
-
----
+**B4.** `numastat -p <pid>` mostra 40% de `numa_miss`. Liste, em ordem, as três verificações que você faria antes de adicionar qualquer flag — e explique por que adicionar `-XX:+UseNUMA` imediatamente pode não produzir efeito nenhum.
 
 ### Intermediário
 
-**5.** Implemente um benchmark JMH que demonstra a diferença de throughput entre:
-- 8 threads incrementando `long[]` sem padding (false sharing)
-- 8 threads incrementando `long[]` com padding de 7 longs entre cada elemento
-- 8 threads incrementando um `LongAdder[]` (um por thread)
+**I1.** Estenda o benchmark da Seção 7 com uma quarta variante usando `@Contended`, incluindo as flags necessárias de compilação e de execução. Compare com `b_espacado` e explique qualquer diferença. Depois argumente: em um serviço de produção, qual das duas você escolheria e por quê?
 
-Execute com `@Fork(3)` e `@GroupThreads(1)`. Reporte o speedup.
+**I2.** Usando o JOL, demonstre que dois campos específicos de uma classe estão na mesma linha de cache. Depois explique por que essa demonstração é **aproximada** e não uma prova — cite os dois motivos discutidos na Seção 4.
 
-**6.** Use JOL para identificar o offset exato de um campo e escreva uma prova de que dois campos específicos em uma classe estão na mesma cache line.
+**I3.** Uma aplicação usa `ConcurrentHashMap<String, AtomicLong>` para contadores, acessado com altíssima frequência. Identifique os problemas de cache dessa estrutura — há pelo menos três, em camadas diferentes — e proponha uma alternativa, justificando o que cada mudança resolve.
 
-**7.** Uma aplicação tem um `ConcurrentHashMap<String, AtomicLong>` que é acessado frequentemente. Identifique os possíveis problemas de cache nessa estrutura e proponha uma alternativa com menos contenção.
+**I4.** Explique, em termos de linha de cache e prefetcher, por que a versão "por coluna" é mais lenta em Java, e calcule quantas linhas são tocadas em cada versão para `M = N = 1000` com `int[][]`.
 
-**8.** Dado o seguinte trecho de código, explique por que a versão "por coluna" é mais lenta que a versão "por linha" em Java, mesmo com o mesmo número de operações:
 ```java
-// Por linha:
-for (int i = 0; i < M; i++)
-    for (int j = 0; j < N; j++)
-        sum += matrix[i][j];
-
-// Por coluna:
-for (int j = 0; j < N; j++)
-    for (int i = 0; i < M; i++)
-        sum += matrix[i][j];
+// por linha                        // por coluna
+for (int i = 0; i < M; i++)         for (int j = 0; j < N; j++)
+  for (int j = 0; j < N; j++)         for (int i = 0; i < M; i++)
+    s += m[i][j];                       s += m[i][j];
 ```
-
----
 
 ### Avançado
 
-**9.** Projete uma classe `PartitionedCounter` para uso em um sistema com 64 partições e 64 threads. Os requisitos são: (a) throughput máximo de incremento, (b) capacidade de ler a soma total com no máximo 5% de overhead no throughput de escrita, (c) objetos de longa duração (não são criados em hot path). Justifique o uso ou não de `@Contended`, `LongAdder`, e se você escolheria SoA ou AoS.
+**A1.** Projete uma classe `PartitionedCounter` para 64 partições e 64 threads, com estes requisitos: (a) throughput máximo de incremento; (b) leitura da soma total com no máximo 5% de impacto no throughput de escrita; (c) objetos de vida longa, não criados no caminho quente. Justifique a escolha entre `@Contended`, `LongAdder` e padding manual, e entre SoA e AoS. Inclua o cálculo de footprint de cada alternativa.
 
-**10.** Em um servidor NUMA de 2 nodes (24 cores cada), um serviço de 32 threads tem 8 threads que produzem objetos e 24 threads que consomem. As threads produtoras e consumidoras podem estar em diferentes NUMA nodes. Explique como `UseNUMA` se comporta neste cenário e se ele ajuda ou prejudica. Proponha uma arquitetura de alocação de memória que minimize NUMA misses.
+**A2.** Em um servidor de 2 nós NUMA (24 núcleos cada), um serviço tem 8 threads produtoras e 24 consumidoras, que podem estar em nós diferentes. Explique como `-XX:+UseNUMA` se comporta neste cenário — inclusive se ele **se aplica**, dado o coletor — e por que ele pode não ajudar. Proponha uma arquitetura de alocação que minimize acessos remotos, discutindo o trade-off com a banda total de memória.
 
-**11.** Usando `perf stat` e `async-profiler`, crie um script de diagnóstico automatizado que detecta false sharing em uma aplicação JVM em produção, calcula um "false sharing score" (métrica composta de LLC miss rate e throughput degradation com N threads), e gera um relatório com os top-5 call stacks responsáveis pelo problema.
+**A3.** Escreva um procedimento de diagnóstico automatizado que detecte false sharing em uma aplicação JVM: colete a curva de eficiência de escala, o MPKI relativo ao baseline e as stacks dominantes de `LLC-load-misses`, e produza um relatório com os cinco candidatos mais prováveis. Explique explicitamente como o seu procedimento **descarta** contenção de lock e limitação por working set — sem isso, ele vai apontar false sharing em toda aplicação com muitos misses.
+
+<details>
+<summary><strong>Gabarito comentado</strong></summary>
+
+**B1:** *Predição:* cabeçalho ocupa 0–11. O `int bufferSize` (4 bytes) preenche o buraco de alinhamento em **12**. Os três `long`, alinhados a 8, ficam em **16, 24 e 32**. Tamanho da instância: 40 bytes. *Linhas de cache:* todos os campos estão entre os offsets 12 e 39, ou seja, **dentro dos primeiros 64 bytes — uma única linha**. *Risco de false sharing entre `writes` e `reads`:* **sim, e alto** — dois `long` em offsets 16 e 24, na mesma linha, escritos por threads diferentes é o caso canônico. Note que a resposta intuitiva "estão em offsets diferentes, então estão separados" é exatamente o erro: separação lógica não é separação física. *Verificação:* rode `ClassLayout.parseClass(Counters.class).toPrintable()` e compare — e repita com `-XX:+UseCompactObjectHeaders`, onde o cabeçalho de 8 bytes desloca tudo em 4.
+
+**B2:** `AtomicLong` mantém **um** campo `volatile long`: todas as threads fazem CAS sobre a **mesma linha de cache**. Cada CAS bem-sucedido invalida a linha nos demais núcleos, e cada CAS que falha exige readquiri-la — o custo cresce mais que linearmente com o número de threads em disputa. `LongAdder` mantém um array de `Cell`, cada uma padded com `@Contended` internamente: threads diferentes escrevem em linhas diferentes, e o `sum()` percorre as células apenas na leitura. *Quando cada um:* com **uma ou poucas threads**, `AtomicLong` vence — é uma única operação atômica, sem indireção e sem lógica de expansão de células, e o `LongAdder` paga um pequeno custo fixo por operação. Com **muitas threads escrevendo**, a ordem se inverte, e a inversão é acentuada: o `AtomicLong` degrada com a contenção enquanto o `LongAdder` escala quase linearmente. O outro fator é a frequência de leitura: `LongAdder.sum()` percorre todas as células e não é atômico em relação a atualizações concorrentes, então um contador lido a cada operação é caso de `AtomicLong`.
+
+**B3:** *Causa 1 — boxing:* cada elemento é um objeto `Long` com cabeçalho, e há custo de desempacotamento. *Causa 2 — indireção e localidade:* o array guarda referências; os objetos apontados estão espalhados pelo heap, então cada acesso é uma potencial falta de cache e o prefetcher não tem como antecipar o próximo endereço, que só é conhecido depois de a referência chegar. *Qual domina em arrays grandes:* **a segunda, com folga**. O desempacotamento custa alguns ciclos; uma falta que vai à DRAM custa centenas. Para arrays pequenos, que cabem na cache, a diferença encolhe muito — o que é uma boa ilustração de que "mais rápido" depende do tamanho do working set. Ressalva: se os valores estiverem dentro do cache de `Long` (−128 a 127) ou se os objetos tiverem sido alocados em sequência e ainda não movidos pelo GC, a localidade pode ser acidentalmente boa — e essa é justamente uma medição que não se deve generalizar.
+
+**B4:** *As três verificações, nesta ordem:* **(1) `numactl --hardware`** — há de fato mais de um nó? Em VM com topologia plana apresentada ao convidado, `numa_miss` pode ser contabilizado sem que exista NUMA real a explorar. **(2) Qual é o coletor?** `-XX:+UseNUMA` é implementado por Parallel GC e, desde o JDK 14, por G1 (JEP 345, apenas Linux). Com ZGC, Shenandoah ou Serial a flag é aceita e **não produz o particionamento** — é o caso clássico de flag silenciosamente inócua. **(3) O processo está confinado?** `taskset`/`numactl` já em uso, ou o escalonador está migrando threads entre nós? Se as threads migram, a localidade de alocação é desfeita pelo próprio escalonamento, e a resposta pode ser fixar afinidade em vez de distribuir o heap. *Por que a flag pode não ter efeito:* além do coletor errado, `UseNUMA` atua sobre a localidade de **alocação** (TLABs por nó). Se o padrão da aplicação é alocar em uma thread e consumir em outra, ou se os objetos são promovidos para a old gen e movidos, a localidade se perde de qualquer forma.
+
+**I1:** A variante exige `--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED` na compilação **e** `-XX:-RestrictContended` mais o mesmo `--add-exports` na execução (no JMH, via `jvmArgsAppend`). Sem `-XX:-RestrictContended`, a anotação é **ignorada em silêncio** fora do `java.base` e o benchmark mede exatamente o caso não-padded, com a conclusão errada de que "`@Contended` não funciona". *Resultado esperado:* desempenho equivalente ao `b_espacado`, já que ambos garantem uma linha exclusiva por contador. *Escolha em produção:* na maior parte dos casos, **não** `@Contended` — ele acopla o build e o runtime a um pacote interno do JDK, exige flags que alguém removerá em uma migração futura, e falha de modo silencioso quando isso acontecer. Padding por índice de array ou `LongAdder` obtêm o mesmo efeito sem essa dívida. `@Contended` se justifica quando você precisa de padding em um campo específico de uma classe existente cuja estrutura não pode mudar — e, mesmo aí, vale documentar as flags junto do código.
+
+**I2:** A demonstração é `ClassLayout.parseClass(...)`, verificando se os offsets dos dois campos satisfazem `offsetA / 64 == offsetB / 64`. *Por que é aproximada e não prova:* **(1) o objeto não está alinhado à linha de cache** — o alinhamento default é de 8 bytes (`ObjectAlignmentInBytes`), então o byte 0 do objeto pode cair em qualquer múltiplo de 8, e dois campos com offsets 56 e 64 podem acabar na mesma linha se o objeto começar deslocado. **(2) o GC move objetos** — o endereço muda a cada compactação, e com ele o deslocamento relativo à linha. A conclusão correta é probabilística: campos com offsets dentro dos mesmos 64 bytes estão **quase sempre** na mesma linha, e campos separados por 128 bytes estão **quase sempre** em linhas distintas — que é precisamente por que o padding padrão é de 128 e não de 64. A prova definitiva de que o false sharing existe não é o layout: é a medição de escalabilidade da Seção 7.
+
+**I3:** Três problemas, em camadas diferentes. **(1) Indireção dupla:** buscar o contador exige percorrer a tabela do mapa (uma falta), chegar ao nó (outra), e alcançar o `AtomicLong` (outra) — três potenciais faltas antes de qualquer trabalho útil. **(2) `AtomicLong` sob contenção:** se um contador é quente, todas as threads fazem CAS na mesma linha (ver B2). **(3) Chaves `String`:** o `hashCode` é cacheado, mas o `equals` em colisão percorre os caracteres, e as `String` são objetos espalhados — mais perseguição de ponteiro no caminho quente. *Alternativa:* se o conjunto de contadores é **conhecido e fixo**, substitua o mapa por um `enum` ou índices inteiros com um `LongAdder[]`, eliminando de uma vez a indireção do mapa, o hashing e a contenção. Se o conjunto é dinâmico, mantenha o `ConcurrentHashMap` mas troque o valor por `LongAdder` e **cacheie a referência** ao contador do lado do chamador, para tirar a busca do caminho quente — pagando o custo de lookup uma vez por thread e não uma vez por evento.
+
+**I4:** Em Java, `int[][]` é um array de referências para arrays de `int`, e cada linha é contígua internamente (*row-major* na prática). *Por linha:* percorre-se `m[i]` inteiro antes de passar ao próximo — passo de 4 bytes, 16 elementos por linha de cache, prefetcher ideal. Para 1000×1000 `int`: cada linha do array tem 4000 bytes = 62,5 linhas de cache; total ≈ 1000 × 62,5 = **62.500 linhas tocadas**, cada uma inteiramente aproveitada. *Por coluna:* cada acesso `m[i][j]` com `i` variando salta para outro array. Cada acesso traz uma linha de 64 bytes da qual **apenas 4 bytes são usados** antes de o laço ir para outro lugar. Total ≈ 1.000.000 acessos, cada um potencialmente uma linha nova = **até 1.000.000 linhas tocadas** — dezesseis vezes mais tráfego de memória para o mesmo trabalho lógico. Ainda: com 1000 linhas de 4000 bytes, o working set da varredura por coluna é de 4 MB, que pode não caber na L2 e talvez nem na L3, agravando o efeito. E o prefetcher não ajuda, porque cada salto vai para um array diferente, sem passo constante entre eles.
+
+**A1:** *Escolha:* `LongAdder[64]` como padrão, e padding manual apenas se a medição mostrar que as próprias referências do array sofrem conflito. *Justificativa item a item.* **(a) Throughput:** o `LongAdder` já resolve o false sharing por dentro (`Cell` com `@Contended`) e é lock-free; com 64 threads em 64 partições, não há linha compartilhada entre escritores. **(b) Leitura com ≤5% de impacto:** `sum()` percorre as 64 células, tocando ~64 linhas — barato em termos absolutos, e não bloqueia nem invalida linhas dos escritores (é leitura). O requisito se cumpre desde que a leitura não seja feita a cada operação; se for, `AtomicLong` com leitura direta pode ser preferível apesar da contenção de escrita, e isso precisa ser medido. **(c) Vida longa:** o footprint de padding é pago uma vez, então a objeção usual a `@Contended` (pressão de GC em objetos de caminho quente) não se aplica. *SoA versus AoS:* **SoA**, ou seja, `LongAdder[]` indexado por partição, e não um array de objetos "partição" contendo contador mais metadados. Motivo: no AoS, os metadados frios ficariam na mesma linha dos contadores quentes, desperdiçando linha e reintroduzindo conflito. *Footprint aproximado:* `LongAdder[64]` com uma `Cell` ativa por adder ≈ 64 × (objeto `LongAdder` + `Cell` padded) — dezenas de KB, desprezível. Um `long[64]` com padding de 16 (`long[1024]`) = 8 KB, ainda menor, e é a alternativa se você quiser evitar a alocação de células e não precisar da expansão dinâmica. Um `@Contended long[64]` em campos separados de uma classe ≈ 64 × 136 bytes ≈ 8,7 KB mais o custo das flags de build.
+
+**A2:** *Primeiro, se aplica?* Verifique o coletor: com ZGC ou Shenandoah, `-XX:+UseNUMA` não produz o efeito descrito e a discussão termina aí. Com G1 (JDK 14+) ou Parallel, prossegue. *Comportamento:* `UseNUMA` faz a JVM alocar TLABs no nó da thread que aloca. No cenário descrito, as **produtoras** alocam os objetos, então os objetos nascem nos nós das produtoras. As **consumidoras**, em número três vezes maior e espalhadas pelos dois nós, acessam esses objetos — e boa parte desses acessos será remota. `UseNUMA` otimiza a localidade de **alocação**, e o padrão produtor-consumidor separa quem aloca de quem consome: **a flag ajuda pouco, e pode até prejudicar**, ao concentrar os objetos nos nós das 8 produtoras enquanto 24 consumidoras os leem de todos os lados. Some a isso a promoção para a old gen, que move objetos sem consideração pelo nó da consumidora. *Arquitetura proposta:* **particionar por nó, e não distribuir**. Duas instâncias lógicas independentes, cada uma confinada a um nó com `numactl --cpunodebind --membind`, com produtoras e consumidoras da mesma partição no mesmo nó, e o particionamento do trabalho feito a montante (por hash da chave, por exemplo). Cada acesso passa a ser local por construção. *Trade-off:* você abre mão de metade da banda agregada de memória por instância e ganha determinismo de latência; passa a operar dois processos ou duas partições lógicas, com o custo operacional correspondente; e o balanceamento entre partições vira sua responsabilidade — se a carga for assimétrica, um nó satura enquanto o outro fica ocioso. Meça as duas configurações: em cargas com boa afinidade de partição, o confinamento costuma vencer; em cargas com acesso realmente global, distribuir é a única opção viável.
+
+**A3:** *Estrutura em três estágios, e o valor está no terceiro.* **Estágio 1 — curva de eficiência:** executar a carga com 1, 2, 4, 8 e 16 threads e calcular `E(N) = (thr_N / thr_1) / N`. A assinatura de false sharing é `E` **decrescente**, chegando a throughput absoluto menor com mais threads. **Estágio 2 — contadores:** `perf stat -e instructions,LLC-load-misses,L1-dcache-load-misses` em cada ponto da curva, computando MPKI e comparando **com o ponto de 1 thread da mesma aplicação**, não com um limiar externo. False sharing tem uma assinatura peculiar: o MPKI **cresce com o número de threads** para o mesmo trabalho lógico por thread. **Estágio 3 — descartes, que é o que separa um detector de um gerador de falsos positivos:** *(i) contenção de lock* — colete JFR e conte `jdk.JavaMonitorEnter` e `jdk.ThreadPark`; se houver volume relevante, o diagnóstico é lock, e a ausência deles é forte evidência a favor de false sharing, porque coerência de cache **não gera evento nenhum** (Tabela 1.7.2-4); confirme com a taxa de trocas de contexto, que é alta em contenção e baixa em false sharing. *(ii) limitação por working set* — meça o MPKI com **uma** thread: se já for alto com uma só, o problema é capacidade, e o crescimento com N é apenas competição pela LLC, não coerência; o teste decisivo é que capacidade **não piora o throughput absoluto** ao adicionar threads, enquanto coerência piora. *(iii) confirmação de layout* — para os candidatos que sobrarem, rodar JOL nas classes das stacks dominantes de `asprof -e LLC-load-misses` e verificar se há campos escritos por threads distintas dentro dos mesmos 64 bytes. *Relatório:* cinco candidatos ordenados por (queda de eficiência × MPKI relativo), cada um com a evidência dos três estágios e o veredito dos dois descartes explícito. Sem o estágio 3, o procedimento aponta false sharing em qualquer aplicação limitada por memória — que é a maioria delas.
+
+</details>
 
 ---
 
 ## 13. Resumo Executivo
 
-- **Cache line = 64 bytes** é a unidade mínima de transferência em toda a hierarquia de memória x86-64 e ARM. Toda operação afeta 64 bytes, não apenas o byte que você leu ou escreveu.
-- **False sharing** ocorre quando threads distintos escrevem variáveis *diferentes* na mesma cache line. O protocolo MESI invalida a linha inteira em todos os outros cores, forçando 100–300 ns por operação ao invés de 1–3 ns — degradação de 100× sem bug de concorrência visível.
-- **Latência de memória varia em 100×:** L1 = 1 ns, L2 = 4 ns, L3 = 30 ns, RAM = 80 ns, NUMA remoto = 150–300 ns. Working set que excede LLC cai diretamente para RAM, aumentando latência 5–10×.
-- **`@Contended`** adiciona 128 bytes de padding ao redor do campo e resolve false sharing para objetos de longa duração. Requer `-XX:-RestrictContended`. Para contadores com alta contenção, `LongAdder` é a solução idiomática — usa `@Contended` internamente nas suas `Cell[]`.
-- **Arrays primitivos** são 5–10× mais cache-friendly que arrays de objetos boxing, pois são contíguos em memória e permitem hardware prefetch. `long[]` vs `Long[]` não é apenas boxing overhead — é a diferença entre cache-friendly e pointer-chasing.
-- **NUMA** penaliza 2–3× acessos de memória remota em servidores dual-socket. `-XX:+UseNUMA` faz a JVM alocar TLABs por NUMA node, beneficiando workloads onde objetos são criados e consumidos pela mesma thread.
-- **JOL** (Java Object Layout) é a ferramenta essencial para verificar layout de objetos antes de commitar código que adiciona campos a classes compartilhadas entre threads.
-- **Diagnóstico de false sharing:** throughput não escala com threads + LLC miss rate > 5% (`perf stat`) + JOL mostra campos hot na mesma cache line. Confirmar com JMH `@Group` antes/depois de adicionar padding.
-- **Prefetcher** é ativado por stride regular. Acesso sequencial a arrays primitivos aproveita ao máximo; pointer chasing e índices aleatórios anulam o prefetcher e forçam RAM latency para cada acesso.
-- **Hardware awareness não substitui algoritmos** mas determina o desempenho real de algoritmos equivalentes. `O(n)` cache-friendly pode superar `O(n log n)` cache-hostile para N real de produção.
+- **A linha de cache é a unidade indivisível do hardware:** 64 bytes em x86-64, mas **128 em Apple Silicon e POWER**. Verifique em vez de assumir — o valor determina toda a aritmética de padding.
+- **Qualquer escrita invalida a linha inteira em todos os outros núcleos.** O MESI não sabe quais bytes cada núcleo usa, e é dessa ignorância que nasce o false sharing.
+- **False sharing degrada em ordens de grandeza e não gera evento em nenhuma ferramenta de bloqueio.** A assinatura é de escalabilidade: o throughput **piora** ao adicionar threads.
+- **Não calcule offsets de cabeça — rode o JOL.** `long` e `double` são alinhados a 8 bytes: com cabeçalho de 12, o primeiro `long` fica no offset **16**, e o buraco de 12 a 15 é preenchido por um campo de 4 bytes, se houver.
+- **Compact Object Headers (JEP 519) é product no JDK 25**, com `-XX:+UseCompactObjectHeaders` e header de 8 bytes, desligado por default. Ele desloca todos os offsets — e, ao empacotar mais campos por linha, pode **agravar** o false sharing enquanto melhora o footprint.
+- **`-XX:+CompactFields` não existe no baseline** (obsoleta no 15, expirada no 16), e `-XX:-UseEmptySlotsInSupers` foi removida no 23. O layout do JDK 15+ é o único.
+- **O GC move objetos, e o alinhamento default é de 8 bytes — não 64.** Qualquer otimização baseada em endereço absoluto é desfeita na primeira compactação; só o padding **dentro** do objeto é estável.
+- **`@Contended` usa 128 bytes por causa do prefetcher de linha adjacente**, não porque exista L1 de 128 bytes em x86. Em código de aplicação exige `--add-exports` **e** `-XX:-RestrictContended`; sem a segunda, é ignorada em silêncio.
+- **`LongAdder` resolve o mesmo problema sem API interna** — suas `Cell` já são padded. Com poucas threads, `AtomicLong` vence; com muitas, a ordem se inverte.
+- **Taxa relativa de miss não diagnostica nada sozinha.** Normalize por instrução (MPKI) e compare com o baseline da própria aplicação, não com um limiar publicado.
+- **Em Java, `Particula[]` não é contíguo:** o array guarda referências. O problema do AoS aqui é indireção, não desperdício de banda — e transportar o raciocínio de `sizeof(struct)` do C leva à conclusão errada.
+- **DRAM local custa ~80–100 ns e remota ~150–300 ns** (fator 2–3×). `-XX:+UseNUMA` só é implementado por Parallel GC e G1 (JEP 345, JDK 14, Linux) e melhora apenas a localidade de **alocação**.
+- **Uma escrita `volatile` não faz flush de cache.** Ela drena o store buffer e proíbe reordenamento; a propagação é por invalidação do MESI. A confusão leva à correção errada.
+- **Distinga false sharing de contenção de lock antes de agir:** lock aparece no JFR e em trocas de contexto; false sharing não aparece em lugar nenhum além dos contadores de hardware e da curva de escalabilidade.
 
 ---
 
 ## 14. Próximo Módulo
 
-**Módulo 1.8.1 — Load Testing Basics: JMeter e k6**
+### Conexão com o Módulo 1.8.1
 
-Este módulo encerra o pilar de Hardware & OS. O próximo pilar (8 — Testes de Carga e Validação) parte do que você aprendeu aqui e aplica em medição sistêmica do sistema completo.
+Este módulo encerra o Pilar 7 no Nível 1. Você percorreu a pilha inteira de baixo para cima: o kernel em 1.7.1, o silício aqui. Sabe medir latência de uma operação individual, ver o layout de um objeto e reconhecer quando o hardware — e não o seu algoritmo — é o limite.
 
-A conexão direta:
-- Hardware awareness ensinou a medir latência de operações individuais (ns) e cache behavior de estruturas de dados
-- Load testing vai medir o sistema como um todo: throughput (RPS), latência (percentis P50/P95/P99), e comportamento sob carga sustentada
-- False sharing e NUMA afetam o throughput máximo alcançável — load testing é a forma de verificar se você atingiu esse teto ou se há outros gargalos
+O **Módulo 1.8.1 — Load Testing: Fundamentos, JMeter e k6** abre o Pilar 8 (Engenharia & Operação em Produção) e muda a escala de observação: do nanossegundo de uma linha de cache para o comportamento do sistema completo sob carga sustentada.
 
-No módulo 1.8.1, você aprenderá:
-- Diferença entre load testing, stress testing, soak testing, spike testing
-- JMeter para cenários HTTP tradicionais com think time e ramp-up
-- k6 para scripting moderno baseado em JavaScript com métricas customizadas
-- Little's Law aplicada à interpretação de resultados de load test
-- Como correlacionar resultados de load test com métricas de JVM (GC pause, thread pool saturation, cache miss rate)
+A ligação é direta e nos dois sentidos. Os tetos que você aprendeu a identificar aqui — coerência de cache, banda de memória, latência NUMA — determinam o throughput máximo alcançável de um serviço. O teste de carga é o que revela se você chegou perto desse teto ou se parou muito antes por outro motivo. E é onde a estatística do Módulo 1.1.2 e a Lei de Little do 1.1.3 voltam a ser exigidas.
+
+### O que você aprenderá
+
+- A diferença entre load, stress, soak e spike testing — e qual pergunta cada um responde.
+- JMeter para cenários HTTP com think time e ramp-up; k6 para scripting e métricas customizadas.
+- *Coordinated omission*: por que a maioria das ferramentas mente sobre a cauda de latência, e como corrigir.
+- Little's Law aplicada à interpretação de resultados, incluindo o cálculo de concorrência a partir de throughput e latência.
+- Como correlacionar o resultado do teste com métricas de JVM: pausa de GC, saturação de pool, taxa de cache miss.
+
+### Evolução de conhecimento
+
+**Tabela 1.7.2-5 — Do nanossegundo ao sistema**
+
+| Conceito em 1.7.2 | Como evolui em 1.8.1 |
+|---|---|
+| Latência de uma operação (ns) | Latência de uma requisição (ms) e sua distribuição |
+| Curva de eficiência de escala com threads | Curva de throughput × concorrência do sistema |
+| MPKI comparado ao baseline | Regressão de performance detectada em CI |
+| "Meça, não estime" aplicado a uma classe | O mesmo princípio aplicado ao sistema completo |
+| O hardware como teto | Descobrir se o teto atingido é o do hardware ou outro |
+
+---
+
+### Leitura adicional canônica
+
+| Fonte | Tipo | Por que ler |
+|---|---|---|
+| [Ulrich Drepper — "What Every Programmer Should Know About Memory" (2007)](https://people.freebsd.org/~lstewart/articles/cpumemory.pdf) | Paper | Ainda a explicação mais completa de hierarquia de cache, associatividade e coerência. Os números de latência envelheceram; os mecanismos, não. |
+| [JEP 519 — Compact Object Headers](https://openjdk.org/jeps/519) | JEP | Product no JDK 25: o header de 8 bytes, a motivação e as implicações de footprint e densidade. |
+| [JEP 450 — Compact Object Headers (Experimental)](https://openjdk.org/jeps/450) | JEP | O detalhamento técnico do novo formato de mark word, mais completo que o da JEP 519. |
+| [JOL — Java Object Layout](https://github.com/openjdk/jol) | Ferramenta | A ferramenta e, sobretudo, os [samples](https://github.com/openjdk/jol/tree/master/jol-samples): cada um demonstra um aspecto do layout, inclusive false sharing e `@Contended`. |
+| [Aleksey Shipilëv — "JVM Anatomy Quarks"](https://shipilev.net/jvm/anatomy-quarks/) | Blog | Vários quarks tratam diretamente deste módulo: layout de objeto, alinhamento, `@Contended` e o custo de compartilhar linha. Metodologia reproduzível em todos. |
+| [JEP 345 — NUMA-Aware Memory Allocation for G1](https://openjdk.org/jeps/345) | JEP | O escopo real de `-XX:+UseNUMA`: quais coletores, qual plataforma, e o que ele faz de fato. |
+| [JEP 508 — Vector API (Tenth Incubator)](https://openjdk.org/jeps/508) | JEP | O estado da vetorização no baseline — ainda em incubação, e por que depende do Valhalla. |
+| [`java.util.concurrent.atomic.LongAdder` — JavaDoc](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html) | Documentação | A justificativa de projeto está no próprio JavaDoc: quando preferir a `AtomicLong` e por quê. |
+| Intel — *64 and IA-32 Architectures Optimization Reference Manual* | Manual | A fonte para prefetchers, PEBS e o comportamento de linha adjacente. Denso; consulte por tópico. |

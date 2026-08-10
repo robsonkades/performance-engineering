@@ -4,388 +4,433 @@
 > **Tempo estimado:** 3 horas
 > **Pilar:** 3 — Garbage Collection
 > **Nível:** 1 — Foundations
+> **Baseline:** OpenJDK 25 LTS (HotSpot). Diferenças relevantes contra 21 e 17 são sinalizadas.
 
 ---
 
 ## 1. Contexto e Motivação
 
-O GC é o componente que mais frequentemente causa violações de SLO em aplicações JVM. Pausas de GC interrompem todas as threads da aplicação (stop-the-world), aumentando a latência p99 de forma não determinística. Um Full GC de 2 segundos em um serviço com SLO de p99 < 200 ms é uma violação imediata — e invisível se você não estiver monitorando GC logs.
+### Qual problema isso resolve
 
-O impacto é transversal: não importa quão otimizado seja o código da aplicação, se o GC entrar em modo patológico, toda a performance colapsa. Entender como os algoritmos funcionam — não apenas quais flags usar — é o que separa o engenheiro que "tentou várias flags" do que resolve o problema na primeira tentativa. Todos os módulos de GC avançados (Nível 2 e 3) pressupõem este modelo mental.
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.**
+
+Um serviço de relatórios com SLO de `p99 < 200 ms` apresentava um comportamento intrigante: a latência média era ótima, a CPU estava confortável, e mesmo assim o alerta de SLO disparava algumas vezes por hora — sempre por poucos segundos, sempre sem correlação com pico de tráfego.
+
+A equipe procurou nos lugares habituais: queries, chamadas externas, contenção de lock. Nada. O que ninguém tinha aberto era o GC log, porque "o GC é automático".
+
+O que o log mostrava era uma pausa `Full GC` de mais de dois segundos, em intervalos regulares. Durante ela, **todas** as threads da aplicação estavam paradas — não lentas, paradas. Uma única dessas pausas basta para violar um SLO de p99 de 200 ms em um serviço com tráfego moderado, e ela não aparece em nenhum profiler de CPU, porque não há CPU sendo consumida pela aplicação: há CPU sendo consumida *pelo* GC, enquanto a aplicação não existe.
+
+O ponto do módulo é que esse diagnóstico levou horas e deveria levar minutos. A informação estava no log desde o começo; faltava o vocabulário para lê-la.
+
+### Por que isso importa
+
+**Tabela 1.3.1-1 — O que degenera sem o modelo**
+
+| Situação | Consequência |
+|---|---|
+| Full GC não monitorado | Violações de SLO periódicas, invisíveis em métricas de CPU e de aplicação |
+| Coletor escolhido por default | Heap grande com coletor errado transforma pausas de ms em pausas de dezenas de segundos |
+| Alta frequência de minor GC ignorada | Cada pausa é curta, mas o custo agregado consome throughput sem aparecer em nenhum gráfico |
+| Promoção prematura | Old gen enche sem que a aplicação retenha nada — e ninguém entende por quê |
+| Tuning por tentativa e erro | Flags copiadas de blog produzem melhora aparente sem mecanismo explicável (Módulo 1.1.1, anti-pattern 5) |
+
+O GC é transversal: por mais otimizado que esteja o código, se o coletor entra em modo patológico, toda a performance colapsa. E, ao contrário da maioria dos subsistemas, ele degrada de forma **não linear** — funciona bem até certo ponto de pressão e depois desmorona.
+
+### Sintomas comuns
+
+- Latência p99 com picos periódicos que não correspondem a picos de carga.
+- Throughput que cai gradualmente ao longo de horas e se recupera com restart.
+- CPU alta sem trabalho de aplicação correspondente.
+- Aplicação que "trava" por segundos, sem log de erro e sem thread bloqueada em lock.
 
 ---
 
 ## 2. Fundamentos Conceituais
 
-### 2.1 O Problema Fundamental do GC
+### O problema fundamental
 
-A JVM aloca objetos continuamente. Sem GC, o heap esgotaria em segundos. O GC precisa identificar e liberar objetos não mais alcançáveis (mortos) — sem parar a aplicação por completo (ou parando o mínimo possível).
+A aplicação aloca continuamente. O GC precisa identificar o que não é mais alcançável e recuperar essa memória — de preferência sem parar a aplicação, e sempre mais rápido do que ela suja o heap.
 
-```
-Aplicação aloca objetos → Heap cheio?
-  Sim → GC: identificar objetos mortos → liberar memória → voltar a alocar
-  Não → continuar alocando
-```
+A palavra-chave é **alcançável**, não "não usado". O GC não sabe se você vai usar um objeto de novo; ele sabe se existe algum caminho de referências que chega até ele a partir de uma raiz. Essa é exatamente a mesma pergunta do class unloading do Módulo 1.2.2 — o que muda é o grafo.
 
-### 2.2 A Generational Hypothesis
+### A hipótese geracional
 
-A observação empírica que fundamenta todos os coletores modernos:
+A observação empírica que sustenta todos os coletores modernos:
 
-> **A maioria dos objetos morre jovem.**
+> **A esmagadora maioria dos objetos morre muito jovem.**
+
+**Figura 1.3.1-1 — Distribuição típica de tempo de vida**
 
 ```
-Distribuição típica do tempo de vida de objetos em aplicações Java:
-
-  Objetos  │
-  vivos    │█
-           │█
-           │██
+  Objetos  │█
+  ainda    │█
+  vivos    │██
            │███
-           │████
-           │████████
+           │█████
+           │█████████
            │████████████████████
-           └───────────────────────── Idade (número de GCs sobrevividos)
-             0  1  2  3  4  5    100
+           └──────────────────────────── idade (coletas sobrevividas)
+             0   1   2   3   4   5   ...
 
-  ~80–95% dos objetos morrem antes do primeiro GC minor
-  (buffers, strings temporárias, DTOs de request, iteradores, etc.)
+  A grande maioria dos objetos não sobrevive à primeira coleta:
+  buffers, DTOs de requisição, iteradores, strings intermediárias.
 ```
 
-**Por que isso importa para o design do GC:** se a maioria morre jovem, é eficiente coletar a região de objetos jovens com alta frequência (GC minor, rápido) e raramente coletar a região de objetos velhos (GC major, mais lento mas necessário com menos frequência).
+**A consequência de design é a parte que importa.** Se quase tudo morre jovem, então coletar uma região pequena e recente é um negócio excelente: o custo de uma coleta por cópia é proporcional ao que está **vivo**, não ao tamanho da região varrida. Uma região onde 95% morreu custa quase nada para coletar, por maior que ela seja.
 
-### 2.3 Os Três Algoritmos Base
+> **Insight:** essa assimetria é a chave para entender todo o resto do módulo — inclusive por que aumentar o Young Gen frequentemente **reduz** o custo total de GC em vez de aumentá-lo. Um Eden maior dá mais tempo para os objetos morrerem antes da coleta, e o que morreu não custa nada para coletar. O caso da Seção 8 é exatamente esse fenômeno ao contrário.
 
-| Algoritmo | Move objetos? | Fragmentação | Custo principal |
+A hipótese **falha** em alguns workloads, e reconhecê-los é parte do diagnóstico: caches grandes, pools de objetos, processamento em lote que retém resultados, e qualquer sistema onde a latência de processamento mantém objetos vivos por muitas coletas (Seção 8).
+
+### Os três algoritmos base
+
+**Tabela 1.3.1-2 — Algoritmos fundamentais**
+
+| Algoritmo | Move objetos? | Fragmentação | Custo dominante |
 |---|---|---|---|
-| **Mark-Sweep** | Não | Sim (free list) | I/O de varredura |
-| **Mark-Compact** | Sim (compacta) | Não | Mover + atualizar referências |
-| **Copying** | Sim (copia para To) | Não | 50% heap desperdiçado |
+| **Mark-Sweep** | Não | Sim — memória livre em blocos dispersos | Varrer o heap inteiro |
+| **Mark-Compact** | Sim, compacta | Não | Mover objetos e atualizar todas as referências |
+| **Copying** | Sim, copia para o outro semi-espaço | Não | Metade do espaço fica reservada |
+
+Nenhum coletor real usa um só: todos combinam algoritmos por região e por geração.
 
 ---
 
 ## 3. Base Teórica
 
-### 3.1 Algoritmo Mark-Sweep
+### Mark-Sweep
 
 ```
-MARK (marcação):
-  Percorre referências a partir dos GC Roots
-  (stack de threads, campos estáticos, JNI refs, ClassLoaders)
-  Marca como "vivo" tudo que é alcançável
+MARK — a partir dos GC roots, marca tudo que é alcançável:
 
-  GC Root → Objeto A → Objeto B → Objeto C  (todos marcados)
-             Objeto A → Objeto D             (marcado)
-             Objeto E                        (não alcançável → MORTO)
+  root → A → B → C     (marcados)
+         A → D          (marcado)
+              E         (inalcançável → morto)
 
-SWEEP (varredura):
-  Percorre todo o heap
-  Objetos não marcados → memória adicionada à free list
+SWEEP — varre o heap; o não marcado vira espaço livre:
 
-Antes:  [VIVO][MORTO][VIVO][MORTO][MORTO][VIVO][MORTO][VIVO]
-Depois: [VIVO][FREE ][VIVO][FREE        ][VIVO][FREE ][VIVO]
+  antes:  [VIVO][MORTO][VIVO][MORTO][MORTO][VIVO][MORTO][VIVO]
+  depois: [VIVO][livre][VIVO][    livre   ][VIVO][livre][VIVO]
 ```
 
-**Problema:** fragmentação. Memória livre em blocos não-contíguos — alocar um objeto grande pode falhar mesmo com memória total suficiente.
+O custo do mark é proporcional aos objetos **vivos**; o do sweep, ao **tamanho do heap**. O problema é a fragmentação: pode haver memória livre suficiente no total e ainda assim faltar um bloco contíguo para um array grande.
 
-### 3.2 Algoritmo Mark-Compact
-
-Resolve a fragmentação: após marcar, move os objetos vivos para o início do heap.
+### Mark-Compact
 
 ```
-Após Mark:    [VIVO][MORTO][VIVO][MORTO][MORTO][VIVO][MORTO][VIVO]
-Após Compact: [VIVO][VIVO ][VIVO][VIVO ][FREE                    ]
-
-Todos os objetos vivos estão contíguos.
-Alocação de novo objeto: bump pointer (incremento de ponteiro — O(1)).
+após mark:     [VIVO][MORTO][VIVO][MORTO][MORTO][VIVO][MORTO][VIVO]
+após compact:  [VIVO][VIVO ][VIVO][VIVO ][         livre        ]
 ```
 
-**Custo:** mover objetos requer atualizar todas as referências apontando para eles. Stop-the-world completo. Usado pelo Serial e Parallel GC no Old Gen.
+Elimina a fragmentação e devolve a alocação por *bump pointer* — incrementar um ponteiro. O preço é alto: mover um objeto exige encontrar e atualizar **todas** as referências que apontam para ele, o que na prática significa parar o mundo. É o algoritmo do old gen no Serial e no Parallel.
 
-### 3.3 Algoritmo Copying (Semi-Space)
-
-Divide o heap em dois semi-espaços (From e To). Só um é usado por vez:
+### Copying (semi-espaço)
 
 ```
-Semi-espaço From (em uso):
-  [VIVO][MORTO][VIVO][VIVO][MORTO][VIVO]
+From (em uso):  [VIVO][MORTO][VIVO][VIVO][MORTO][VIVO]
 
-GC Copying:
-  1. Marca objetos vivos no From
-  2. Copia apenas os vivos para o To (bump pointer no To)
-  3. Inverte From e To
-  4. From antigo é liberado inteiro (reset do ponteiro — O(1))
+  1. identifica os vivos
+  2. copia SÓ os vivos para o To, em sequência
+  3. troca os papéis de From e To
+  4. o From antigo é liberado inteiro, resetando um ponteiro
 
-Semi-espaço To (após GC):
-  [VIVO][VIVO][VIVO][VIVO][FREE              ]
+To (após):      [VIVO][VIVO][VIVO][VIVO][      livre      ]
 ```
 
-**Vantagens:** sem fragmentação; alocação por bump pointer (~3 instruções, ~1ns). **Desvantagem:** só usa 50% do heap. Usado nos Survivor Spaces do Young Gen.
+> **Insight:** o copying é o algoritmo que torna a hipótese geracional lucrativa, porque seu custo é proporcional ao que **sobrevive**, e não ao que foi alocado. Coletar um Eden de 1 GB em que 99% morreu custa aproximadamente o mesmo que coletar um Eden de 100 MB em que 99% morreu. É por isso que os survivors e o Eden usam copying, e é por isso que "alocar muito" não é, por si só, um problema — o problema é **sobreviver** muito.
 
-### 3.4 Reference Counting (contexto histórico)
+O custo é reservar espaço para a cópia. Nos survivor spaces isso é aceitável, porque eles são pequenos.
 
-Cada objeto mantém um contador de referências. Quando chega a zero, é liberado imediatamente. **Não usado no HotSpot** como algoritmo principal — o problema são ciclos de referência (A→B→A ambos com count=1, mas inacessíveis). Relevante para CPython, Swift ARC. Em Java: `WeakReference`, `SoftReference`, `PhantomReference` são complementos ao tracing GC, não referência counting pura.
+### Reference counting — e por que não
 
-### 3.5 Os Coletores do HotSpot (JDK 21)
+Cada objeto guarda um contador; ao chegar a zero, é liberado imediatamente. **O HotSpot não usa isso**, por dois motivos: ciclos de referência (`A→B→A`, ambos com contador 1 e ambos inalcançáveis) nunca chegariam a zero, e manter o contador exige uma escrita a cada atribuição de referência — caro em código concorrente. `WeakReference`, `SoftReference` e `PhantomReference` são complementos ao tracing GC, não contagem de referências.
 
-| Coletor | Algoritmo Young | Algoritmo Old | Pausas | Ideal para |
+### Os coletores do HotSpot no baseline 25
+
+**Tabela 1.3.1-3 — Coletores disponíveis no OpenJDK 25**
+
+| Coletor | Young | Old | Perfil de pausa | Status no 25 |
 |---|---|---|---|---|
-| **Serial** | Copying | Mark-Compact | STW completo, 1 thread | Heap < 100 MB, single-core, batch |
-| **Parallel** | Copying (paralelo) | Mark-Compact (paralelo) | STW, N threads GC | Throughput máximo, batch jobs |
-| **G1** | Copying (regions) | Concurrent marking + Mixed GC | Pausas controláveis | Default JDK 9+, heaps 4–32 GB |
-| **ZGC** | Concurrent | Concurrent compaction | < 1–2 ms | Heaps grandes, latência crítica |
-| **Shenandoah** | Concurrent | Concurrent compaction | < 10 ms | Similar ao ZGC |
-| **Epsilon** | Nenhum | Nenhum | Nenhuma | Benchmarking, duração muito curta |
+| **Serial** | Copying | Mark-Compact | STW, 1 thread; proporcional ao heap vivo | Disponível; ergonomia o escolhe em máquinas pequenas |
+| **Parallel** | Copying paralelo | Mark-Compact paralelo | STW, N threads; Full GC proporcional ao heap | Disponível; melhor throughput bruto em batch |
+| **G1** | Copying por regiões | Concurrent marking + Mixed GC | Alvo configurável (`MaxGCPauseMillis`, default **200 ms**) | **Default desde o JDK 9** |
+| **ZGC** | Concorrente | Compactação concorrente | **Sub-milissegundo, independente do tamanho do heap** | **Generacional por definição** — JEP 439 (21), default via JEP 474 (23), modo não-generacional **removido** pela JEP 490 (24) |
+| **Shenandoah** | Concorrente | Compactação concorrente | Baixo milissegundo, independente do heap | **Generacional product no 25** (JEP 521); experimental no 24 (JEP 404) |
+| **Epsilon** | — | — | Nenhuma (não coleta) | Para benchmarking e processos de vida curta |
 
-> G1 é o default desde JDK 9. ZGC foi produção-ready no JDK 15. Generational ZGC (JDK 21, JEP 439) está disponível com `-XX:+ZGenerational`; torna-se default no JDK 23+.
+> **Específico de versão (JDK 25):** duas afirmações muito repetidas em material de 2021–2023 estão obsoletas. **Não existe mais `-XX:+ZGenerational`** — o modo não-generacional foi removido no JDK 24 e `-XX:+UseZGC` já entrega o coletor generacional; a flag antiga não tem função. E **Shenandoah não é mais single-generation**: o modo generacional virou product no 25. Qualquer comparativo de coletores herdado de antes do JDK 23 precisa ser refeito.
 
-### 3.6 O Ciclo do Young Gen (GC Minor)
+> **Armadilha:** a coluna de pausa é a mais mal interpretada da tabela. Pausas sub-milissegundo do ZGC **não** significam que ele é sempre a escolha certa: ele paga esse resultado com barreiras em leitura e escrita (Módulo 1.2.1, §11) e com CPU concorrente que compete com a aplicação. Em um job batch sem SLO de latência, o Parallel entrega mais trabalho por hora. Pausa curta é um requisito, não uma virtude universal.
+
+### O ciclo do Young Gen
 
 ```
-1. Todos os novos objetos são alocados no Eden (via TLAB — ~3ns)
-2. Eden enche → GC Minor dispara (stop-the-world)
-3. Objetos vivos no Eden + S0 (From) são copiados para S1 (To)
-4. Objetos com idade >= MaxTenuringThreshold (default: 15) → Old Gen
-5. Eden + S0 são resetados (bump pointer reset — O(1))
-6. S0 e S1 trocam de papel
-7. Duração típica: 10–50 ms
+1. Objetos novos são alocados no Eden, via TLAB
+2. Eden enche → coleta da young (stop-the-world)
+3. Vivos do Eden e do survivor "From" são copiados para o "To"
+4. Quem passou de MaxTenuringThreshold (default 15) é promovido ao Old
+5. Eden e o From antigo são liberados de uma vez, resetando ponteiros
+6. From e To trocam de papel
 ```
 
-### 3.7 O Ciclo do Old Gen (GC Major / Full GC)
+A duração depende de **quanto sobreviveu**, não de quanto foi alocado — consequência direta do copying.
 
-Old Gen enche → GC Major ou Full GC:
-- **G1 Mixed GC:** coleta regiões Old com mais lixo, parcialmente concorrente.
-- **Full GC:** para tudo, coleta todo o heap. O evento mais custoso — centenas de ms a vários segundos.
+### O ciclo do Old Gen
 
-```bash
-# No GC log, distinguir:
-# GC(tipo) Pause Young → GC minor (rápido, frequente)
-# GC(tipo) Pause Mixed → G1 coleta algumas regiões Old
-# GC(tipo) Pause Full  → Full GC (lento, evitar em produção)
+Quando o old gen enche, as opções variam por coletor. No G1, o caminho normal é o **Mixed GC**: após a marcação concorrente, o coletor sabe quais regiões old têm mais lixo e coleta as regiões young mais um subconjunto das old mais lucrativas, respeitando o alvo de pausa.
+
+O **Full GC** é o caminho de exceção — coleta tudo, parando o mundo, com custo proporcional ao heap. No G1 ele é um *fallback*, sinal de que algo deu errado antes.
+
+```
+No GC log, os três casos:
+  Pause Young (Normal)           → coleta da young
+  Pause Young (Mixed)            → young + algumas regiões old
+  Pause Full                     → fallback; deve ser zero em produção saudável
 ```
 
 ---
 
-## 4. Funcionamento na JVM (HotSpot Internals)
+## 4. Funcionamento na JVM
 
-### 4.1 TLAB → Eden → GC: O Fluxo de Alocação
-
-No HotSpot, a cadeia de alocação funciona assim:
+### Do TLAB ao GC
 
 ```
-Thread X: new Pedido()
-  → TLAB[Thread X]: bump pointer += sizeof(Pedido)  (~1–3ns, sem lock)
-  → TLAB esgotado?
-      Não: retorna referência
-      Sim: solicita novo TLAB do Eden
-           → Eden esgotado?
-               Não: novo TLAB alocado, retorna referência
-               Sim: GC Minor disparado (STW)
+Thread X executa new Pedido()
+  → TLAB da thread X: incrementa o ponteiro de topo (sem sincronização)
+  → o TLAB acabou?
+       não → devolve a referência
+       sim → pede um novo TLAB ao Eden
+              → o Eden acabou?
+                   não → novo TLAB, devolve a referência
+                   sim → dispara a coleta da young
 ```
 
-O TLAB é a razão pela qual alocação Java é tão rápida: a vasta maioria das alocações é um simples incremento de ponteiro, sem sincronização. A pressão de GC não vem da alocação em si, mas da **taxa de descarte** — objetos alocados que morrem rapidamente precisam ser coletados.
+O caminho rápido é um incremento de ponteiro — poucos nanossegundos, na ordem de grandeza de um acesso a L1. Como visto no Módulo 1.2.1, **o custo da alocação não está na alocação**: está na coleta futura do que foi alocado, e essa coleta só cobra pelo que sobreviveu.
 
-### 4.2 Write Barrier e Card Table (Referências Old→Young)
+### Write barrier e card table
 
-Um problema fundamental do GC geracional: e se um objeto Old Gen referencia um objeto Young Gen? Sem tratamento especial, o GC Minor teria que escanear todo o Old Gen para encontrar essas referências — o que eliminaria o benefício de só coletar o Young Gen.
+Um coletor geracional enfrenta um problema: se um objeto na old referencia um objeto na young, coletar só a young exigiria descobrir essa referência — e varrer a old inteira anularia todo o ganho.
 
-**Solução: Card Table + Write Barrier.**
-
-```
-Heap dividido em cards de 512 bytes:
-  [card 0][card 1][card 2][card 3]...[card N]
-    OldGen   OldGen  YoungGen  ...
-
-Write Barrier (executada em TODA atribuição de referência):
-  oldObject.field = youngObject
-  → cardTable[address_of(oldObject) >> 9] = DIRTY
-
-GC Minor:
-  → Escaneia apenas cards DIRTY no Old Gen
-  → Encontra referências Old→Young sem escanear todo o Old Gen
-```
-
-O write barrier é código inserido pelo JIT em **cada escrita de referência** no programa. Tem custo de ~1–3 ns por escrita — imperceptível individualmente, mas em aplicações com alta taxa de escrita pode representar 1–5% do throughput total.
-
-### 4.3 Safe Points: Como o STW Funciona
-
-Para uma coleta stop-the-world, a JVM precisa que **todas as threads da aplicação parem** em um estado seguro (stack frames "limpos" para enumeração de referências). Isso é feito via **safe points**:
-
-1. A JVM sinaliza a necessidade de safe point (seta uma flag global).
-2. Cada thread da aplicação verifica esta flag nos "safe point polls" — inseridos pelo JIT em locais estratégicos (retornos de método, voltas de loop).
-3. Quando a thread atinge um safe point poll, ela para e fica aguardando.
-4. Quando **todas** as threads pararam → GC começa.
-5. GC termina → threads retomam.
+A solução clássica é a **card table**, alimentada por um **write barrier** que o JIT insere em toda escrita de referência:
 
 ```
-Linha do tempo (GC Minor típico com G1):
-  t=0ms:   JVM sinaliza safe point
-  t=2ms:   Última thread atinge safe point (Time-to-Safepoint)
-  t=2ms:   GC começa — root scanning, cópia de objetos Young
-  t=18ms:  GC termina
-  t=18ms:  Threads retomam
+O heap é dividido em cards de 512 bytes; a card table tem um byte por card.
 
-"Pause Young 16ms" no GC log = tempo de t=2ms a t=18ms
-  (Time-to-Safepoint não é contado no "Pause" do log!)
+  objetoOld.campo = objetoYoung
+    → cardTable[endereço(objetoOld) >> 9] = DIRTY      // 2^9 = 512
+
+Na coleta da young:
+    → varre apenas os cards DIRTY da old
+    → as referências encontradas entram como raízes adicionais
 ```
 
-O **Time-to-Safepoint** (TTSP) é o tempo que a JVM espera para trazer todas as threads ao safe point. Se uma thread está em um loop sem safe point poll (ex: loop tight sem chamadas de método), o TTSP pode ser alto — e a pausa real vista pela aplicação é maior que a pausa reportada no GC log.
+> **Armadilha:** o esquema acima é o do Serial e do Parallel. O **G1**, que é o default, usa um mecanismo bem mais caro: um *pre-barrier* SATB para a marcação concorrente **mais** um *post-barrier* que enfileira cards sujos para processamento parcialmente concorrente. É um dos motivos pelos quais o Parallel ainda ganha do G1 em throughput bruto. O ZGC generacional usa store barriers com a mesma finalidade (Módulo 1.2.1, §11). O mecanismo completo é assunto do Módulo 2.3.1 — aqui o que importa reter é que **escrever uma referência nunca é só escrever uma referência**.
 
-### 4.4 GC Roots: O Que É Rastreado
+### Safepoints: como o stop-the-world acontece
 
-A marcação parte dos GC Roots — referências que são definitivamente vivas:
+Para uma coleta STW, todas as threads da aplicação precisam parar em um ponto onde a JVM consegue enumerar as referências com segurança.
 
-| GC Root | Descrição | Exemplo |
+```
+1. A JVM sinaliza que um safepoint é necessário
+2. Cada thread verifica isso nos safepoint polls que o JIT inseriu
+   (retornos de método, backedges de loop)
+3. Ao chegar em um poll, a thread para e espera
+4. Quando a ÚLTIMA thread parou → o GC começa
+5. GC termina → todas retomam
+```
+
+```
+Linha do tempo de uma coleta:
+  t=0     JVM pede o safepoint
+  t=2ms   a última thread chega  ← Time-To-SafePoint (TTSP)
+  t=2ms   o GC começa
+  t=18ms  o GC termina, as threads retomam
+
+  O log reporta "16ms" — de t=2 a t=18.
+  A aplicação sentiu 18ms.
+```
+
+> **Insight:** o **TTSP não entra na pausa reportada no GC log**. Se um relatório de incidente mostra pausas de 16 ms e os clientes reclamam de 200 ms, o TTSP é a primeira hipótese — e ele fica alto quando alguma thread está presa em um loop sem poll de safepoint, exatamente o mecanismo do safepoint bias do Módulo 1.1.1, §11. Investigue com `-Xlog:safepoint`.
+
+### GC roots
+
+**Tabela 1.3.1-4 — De onde parte a marcação**
+
+| Raiz | O que é | Exemplo |
 |---|---|---|
-| Stack de threads | Variáveis locais e parâmetros em todos os frames | `Pedido p = new Pedido()` em método ativo |
-| Campos estáticos | Variáveis estáticas de classes carregadas | `static Cache INSTANCE` |
-| JNI References | Referências mantidas por código nativo | JNI `NewGlobalRef()` |
-| ClassLoader references | Classes carregadas por CLs ativos | Toda classe do App ClassLoader |
-| Monitor objects | Objetos usados como locks de `synchronized` | `synchronized(obj)` em uso |
+| Stacks de threads | Locais e parâmetros de todos os frames ativos | `Pedido p = new Pedido()` em método em execução |
+| Campos estáticos | Estáticos de classes carregadas | `static Cache INSTANCE` |
+| Referências JNI | Mantidas por código nativo | `NewGlobalRef()` |
+| ClassLoaders vivos | As classes que eles definiram | Tudo do App ClassLoader (Módulo 1.2.2) |
+| Monitores em uso | Objetos servindo de lock | `synchronized (obj)` em execução |
 
-Qualquer objeto não alcançável a partir desses roots é elegível para coleta.
+### G1: regiões e Mixed GC
 
-### 4.5 G1GC: Regiões e Mixed GC
-
-O G1 divide o heap em **regiões de tamanho fixo** (1–32 MB, calculado como `heap_size / 2048`):
+O G1 divide o heap em regiões de tamanho uniforme, calculado no startup para totalizar cerca de 2.048 regiões (entre 1 MB e 32 MB).
 
 ```
-Heap G1 (exemplo: 16 GB, regiões de 8 MB = 2048 regiões):
+Heap de 16 GB com regiões de 8 MB = 2.048 regiões:
 
-  [Eden][Eden][Eden][S0  ][S1  ][Old ][Old ][Humongous  ][Old ][Free]
-  [Eden][Free][Old ][Old ][Free][Old ][Free][           ][Free][Free]
-  ...
+  [Eden][Eden][Eden][ S ][ S ][Old][Old][ Humongous ][Old][livre]
+  [Eden][livre][Old][Old][livre][Old][livre][        ][livre][livre]
 
-  Cada região tem um tipo dinâmico — pode mudar entre GC cycles
+  O tipo de cada região é dinâmico e muda entre ciclos.
 ```
 
-**Mixed GC:** após o ciclo de concurrent marking, G1 sabe quais regiões Old têm mais lixo. No Mixed GC, ele coleta **todas as regiões Young + algumas regiões Old** (as mais cheias de lixo), mantendo a pausa dentro do `MaxGCPauseMillis`.
+**Mixed GC:** depois da marcação concorrente, o G1 sabe quanto lixo cada região old contém e escolhe as mais lucrativas para coletar junto com as young — mantendo a pausa dentro do alvo. É o que evita que o old gen precise de um Full GC.
 
-**Humongous Objects:** objetos > 50% do tamanho de região (ex: > 4 MB para regiões de 8 MB) são alocados diretamente no Old Gen em regiões contíguas. Não passam pelo Young Gen, não beneficiam da coleta frequente do Minor GC, e podem causar fragmentação de regiões.
+**Humongous objects:** objetos maiores que metade de uma região são alocados direto em regiões contíguas do old gen. Não passam pelo Eden, não se beneficiam da coleta frequente, e exigem **contiguidade** — que a fragmentação pode negar (Módulo 1.2.1, §11).
 
-### 4.6 Concurrent Marking (G1)
+### Marcação concorrente no G1
 
-G1 realiza a marcação **concorrentemente** com a aplicação, em múltiplas fases:
+**Tabela 1.3.1-5 — Fases do ciclo de marcação (nomes como aparecem no log)**
 
-```
-Fase                    | Concurrent? | Descrição
-------------------------|-------------|-------------------------------------------
-Initial Mark            | STW (curto) | Marca raízes diretas; piggyback em GC Minor
-Root Region Scan        | Concurrent  | Escaneia Survivor regions do Minor GC anterior
-Concurrent Mark         | Concurrent  | Marca todos os objetos vivos no Old Gen
-Remark                  | STW (curto) | Finaliza a marcação (SATB snapshot)
-Cleanup                 | STW (curto) | Identifica regiões completamente vazias
-```
+| Fase no log | Pausa? | O que faz |
+|---|---|---|
+| `Pause Young (Concurrent Start)` | STW curta | Marca as raízes, aproveitando uma coleta da young |
+| `Concurrent Mark` | Concorrente | Percorre o grafo de objetos vivos |
+| `Pause Remark` | STW curta | Finaliza a marcação, processando o snapshot SATB |
+| `Pause Cleanup` | STW curta | Identifica regiões inteiramente vazias, recuperadas de imediato |
 
-O custo é distribuído ao longo do tempo: em vez de um grande STW, a JVM paga um overhead contínuo de ~5–10% de CPU para o concurrent marking.
+> **Específico de versão:** o nome "Initial Mark", comum em material anterior ao JDK 9, **não aparece** no unified logging — a fase correspondente é `Pause Young (Concurrent Start)`. Procurar por "Initial Mark" em um log moderno não retorna nada.
+
+O custo não desaparece: ele é trocado por overhead contínuo de CPU nas threads concorrentes de GC. É um trade-off explícito de latência contra throughput.
 
 ---
 
 ## 5. Ferramentas e Instrumentação
 
-### 5.1 Habilitando GC Logging (JDK 21)
+### Habilitando o GC log
 
 ```bash
 java \
   -Xlog:gc*:file=gc.log:time,uptime,level,tags:filecount=5,filesize=20m \
   -jar app.jar
-
-# Decodificando os campos:
-# gc*           → todos os subsistemas de GC
-# file=gc.log   → arquivo de saída (+ rotação com filecount/filesize)
-# time          → timestamp wall-clock
-# uptime        → tempo desde início da JVM
-# level         → INFO, DEBUG, etc.
-# tags          → gc, gc+heap, gc+phases, etc.
 ```
 
-### 5.2 Lendo uma Linha de GC Log
-
 ```
-[2024-11-15T10:42:33.456+0000][5.234s][info][gc] GC(42) Pause Young (Normal) (G1 Evacuation Pause) 234M->178M(512M) 12.345ms
-
-Decodificando:
-  GC(42)                    → 43ª coleta desde início (índice 0-based)
-  Pause Young (Normal)      → tipo: GC Minor, subtipo Normal
-  (G1 Evacuation Pause)     → fase do G1
-  234M->178M(512M)          → heap antes→depois(máximo)
-  12.345ms                  → duração da pausa STW
+gc*                    todos os subsistemas de GC
+file=gc.log            arquivo de saída
+filecount/filesize     rotação — sem isso, o log cresce sem limite
+time,uptime            wall-clock e tempo desde o start (use os dois)
+level,tags             severidade e origem da linha
 ```
 
-### 5.3 JFR: Eventos de GC
+> **Insight:** inclua sempre `uptime` junto de `time`. O wall-clock correlaciona com incidentes e dashboards; o uptime revela padrões que dependem do tempo de execução do processo — degradação progressiva, aquecimento, e o efeito de restart que enganou a investigação do Módulo 1.1.1.
+
+### Lendo uma linha
+
+```
+[2026-07-20T10:42:33.456+0000][5.234s][info][gc] GC(42) Pause Young (Normal) (G1 Evacuation Pause) 234M->178M(512M) 12.345ms
+                                                  │      │                    │                     │              │
+                                                  │      │                    │                     │              └ duração da pausa
+                                                  │      │                    │                     └ heap antes→depois(máximo)
+                                                  │      │                    └ causa
+                                                  │      └ tipo da coleta
+                                                  └ número sequencial da coleta
+```
+
+O campo mais informativo é a **causa** entre parênteses: `G1 Evacuation Pause` é rotina; `G1 Evacuation Failure`, `Metadata GC Threshold`, `GCLocker Initiated GC` e `System.gc()` cada um aponta para um diagnóstico diferente.
+
+### JFR
 
 ```bash
-# Gravar JFR com eventos de GC
 jcmd <PID> JFR.start duration=60s settings=profile filename=/tmp/gc.jfr
 
-# Eventos relevantes:
-# jdk.GarbageCollection        — cada coleta (tipo, duração, cause)
-# jdk.GCHeapSummary            — before/after cada GC (used, committed)
-# jdk.YoungGarbageCollection   — detalhes específicos do Young GC
-# jdk.OldGarbageCollection     — detalhes do Old Gen GC
-# jdk.GCPhasePause             — fases individuais do G1
+jfr print --events jdk.GarbageCollection /tmp/gc.jfr      # tipo, duração, causa
+jfr print --events jdk.GCHeapSummary /tmp/gc.jfr          # heap antes/depois
+jfr print --events jdk.GCPhasePause /tmp/gc.jfr           # fases individuais
+jfr print --events jdk.ObjectAllocationSample /tmp/gc.jfr # quem aloca
 ```
 
-### 5.4 VisualVM e JConsole
+> **Específico de versão (JDK 16+):** para descobrir os maiores alocadores, use **`jdk.ObjectAllocationSample`**, habilitado por default. Os eventos antigos `jdk.ObjectAllocationInNewTLAB` e `jdk.ObjectAllocationOutsideTLAB` continuam existindo mas estão **desabilitados por default** desde o JDK 16 (JDK-8257602) — pedi-los em uma gravação `profile` retorna vazio.
 
-No VisualVM com plugin Visual GC:
-- Aba **Monitor** → painel CPU mostra "GC activity" como linha separada.
-- Plugin Visual GC mostra animação em tempo real do Eden, S0, S1, e Old Gen sendo preenchidos e esvaziados.
-- Acima de 10% GC activity: preocupante. Acima de 30%: crítico.
+### Calculando o GC overhead
+
+O indicador mais direto de saúde é a fração do tempo gasta em pausa. O script abaixo usa apenas awk POSIX:
+
+```bash
+awk '
+  /Pause/ && match($0, /[0-9]+\.[0-9]+ms/) {
+    total += substr($0, RSTART, RLENGTH - 2)
+    n++
+  }
+  END {
+    if (n == 0) { print "nenhuma pausa encontrada"; exit }
+    printf "pausas: %d | total: %.1f ms | media: %.2f ms\n", n, total, total / n
+  }
+' gc.log
+```
+
+> **Armadilha:** a forma `match($0, /regex/, array)` de três argumentos, comum em exemplos na internet, é **extensão do GNU awk**. No awk padrão do macOS e do BSD ela falha silenciosamente e o total sai zero — dando a impressão de um sistema saudável. O script acima usa `RSTART`/`RLENGTH`, que são POSIX.
 
 ---
 
 ## 6. Metodologia Prática
 
-### 6.1 Métricas Essenciais de GC
+### Métricas essenciais
 
-| Métrica | Como calcular | SLO típico |
+**Tabela 1.3.1-6 — O que medir**
+
+| Métrica | Como obter | Referência |
 |---|---|---|
-| Throughput de GC | `1 - (tempo_total_GC / tempo_total)` | > 99% (GC usa < 1% do tempo) |
-| Frequência de Minor GC | Número de Minor GCs / minuto | < 10/min para serviços REST |
-| Duração de pausa p99 | Histograma de durações de pausa | < 100 ms (G1), < 2 ms (ZGC) |
-| Frequência de Full GC | Full GCs por hora | 0 em produção saudável |
+| GC overhead | tempo total em pausa ÷ uptime | abaixo de alguns por cento |
+| Frequência de Full GC | `grep -c "Pause Full" gc.log` | **zero** em produção saudável |
+| Distribuição de pausa | histograma das durações, não a média | p99 dentro do orçamento do SLO |
+| Causa predominante | campo entre parênteses no log | rotina vs. patologia |
 
-### 6.2 GC Overhead como Proxy de Saúde
+> **Insight:** repare que "duração média de pausa" não está na tabela. Pausas de GC são o exemplo canônico de distribuição de cauda pesada do Módulo 1.1.2 — a média é dominada pelas coletas rotineiras e esconde exatamente o Full GC ocasional que quebra o SLO. Meça a distribuição.
 
-```bash
-# Calcular GC overhead a partir do GC log
-grep "Pause" gc.log | awk '{
-    match($0, /([0-9]+\.[0-9]+)ms/, arr);
-    total += arr[1]; count++
-}
-END {
-    print "Total GC time: " total "ms"
-    print "GC pauses: " count
-    print "Avg pause: " total/count "ms"
-}'
-```
-
-### 6.3 Escolhendo o Coletor
+### Escolhendo o coletor
 
 ```
-SLO de latência < 10ms p99?
-  → ZGC (JDK 15+) ou Shenandoah
-  → Configuração: -XX:+UseZGC
+O SLO de latência é apertado (p99 na casa de poucos ms)?
+  → ZGC (generacional por definição no baseline) ou Shenandoah
+  → -XX:+UseZGC   /   -XX:+UseShenandoahGC
 
-Aplicação batch/ETL, throughput > latência?
-  → ParallelGC
-  → Configuração: -XX:+UseParallelGC
+É batch/ETL, throughput importa mais que latência?
+  → Parallel
+  → -XX:+UseParallelGC
 
-Caso geral (latência < 200ms p99, heap 1–32 GB)?
-  → G1 (default)
-  → Configuração: -XX:+UseG1GC (ou omitir — é o default)
+Caso geral, serviço com SLO na casa de dezenas ou centenas de ms?
+  → G1 (default — não precisa de flag)
 ```
 
-### 6.4 Flags de Baseline (G1, JDK 21)
+A decisão real quase nunca é "qual é o melhor", e sim **qual restrição domina**. Se o seu SLO é de throughput e você escolheu um coletor de baixa latência, pagou barreiras e CPU concorrente por uma propriedade que não usa.
+
+### Flags de baseline
 
 ```bash
 java \
-  -Xms4g -Xmx4g \                           # Heap fixo — evita resize durante execução
-  -XX:+UseG1GC \                             # Explícito (é o default)
-  -XX:MaxGCPauseMillis=200 \                # Target de pausa (G1 tenta honrar, não garante)
-  -XX:G1HeapRegionSize=16m \               # Tamanho de região (auto se omitido)
-  -Xlog:gc*:file=gc.log:time,uptime,tags \ # Logging essencial
+  -Xms4g -Xmx4g \                                     # heap fixo (Módulo 1.2.1)
+  -XX:MaxGCPauseMillis=200 \                          # alvo, NÃO garantia
+  -Xlog:gc*:file=gc.log:time,uptime,tags:filecount=5,filesize=20m \
   -jar app.jar
+```
+
+Não há `-XX:+UseG1GC` porque ele é o default, e não há `G1HeapRegionSize` porque a ergonomia calcula um valor adequado — fixá-lo sem medir é tuning por superstição.
+
+### Um procedimento de diagnóstico
+
+```
+Suspeita de problema de GC
+│
+├── 1. Existe Full GC?           grep -c "Pause Full" gc.log
+│      → se > 0, essa é a investigação. Vá para a causa.
+│
+├── 2. Qual o GC overhead?       (script da Seção 5)
+│      → alto com pausas curtas = frequência, não duração
+│
+├── 3. Qual a causa predominante?
+│      Evacuation Failure  → old gen saturado
+│      Metadata GC Threshold → Metaspace (Módulo 1.2.2)
+│      GCLocker            → seção crítica JNI (Seção 11)
+│      System.gc()         → alguém está chamando explicitamente
+│
+├── 4. A pausa reportada bate com a sentida pela aplicação?
+│      → se não, investigue TTSP com -Xlog:safepoint
+│
+└── 5. Só então mude UMA flag e meça de novo (Módulo 1.1.1)
 ```
 
 ---
@@ -394,282 +439,328 @@ java \
 
 ### Objetivo
 
-Observar GC minor, major e Full GC em logs reais e calcular métricas de saúde.
+Gerar pressão de GC controlada, ler o log resultante, calcular o overhead e comparar coletores no mesmo workload.
 
-```bash
-mkdir -p lab-1.3.1/src/main/java/lab
-cd lab-1.3.1
+### Ambiente
+
+```
+JDK:      OpenJDK 25 (Temurin 25 ou equivalente)
+Build:    Maven 3.9+
+CPU:      mínimo 4 núcleos
+RAM:      mínimo 2 GB disponíveis
+Tempo:    ~3 min por execução + 60 min de análise
 ```
 
-**`src/main/java/lab/GCPressureDemo.java`:**
+Reaproveite o projeto do laboratório 1.1.1 (`pom.xml`, `Dockerfile` e o artefato `target/benchmarks.jar` já existem). Crie o arquivo abaixo em `src/main/java/lab/`.
+
+**Listing 1.3.1-1 — `src/main/java/lab/GCPressureDemo.java`**
 
 ```java
 package lab;
 
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.List;
 
 public class GCPressureDemo {
 
-    static volatile List<byte[]> retainedObjects = new ArrayList<>();
+    /**
+     * Anel de referências: garante que as alocações de vida curta ESCAPAM.
+     * Sem isto, o JIT pode eliminá-las por escape analysis e o laboratório
+     * mede um workload que não existe (ver Módulo 1.4.2).
+     */
+    static final byte[][] ring = new byte[256][];
+    static int ringIndex = 0;
+
+    /** Cache simulado: objetos de vida longa, que vão para o old gen. */
+    static final List<byte[]> cache = new ArrayList<>();
 
     public static void main(String[] args) throws Exception {
-        System.out.println("Gerando pressão de GC. Observe gc.log em paralelo.");
-        System.out.println("Pressione Ctrl+C para parar.\n");
+        long fimEm = System.nanoTime() + 120_000_000_000L;   // 2 minutos
+        long inicio = System.nanoTime();
+        long proximaAdicao = inicio;
+        int ciclos = 0;
 
-        ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
+        System.out.println("Gerando pressão de GC por 2 minutos.");
+        System.out.println("Acompanhe o log em outra janela.\n");
 
-        // Thread 1: objetos de vida curta (Young Gen pressure)
-        scheduler.scheduleAtFixedRate(() -> {
-            for (int i = 0; i < 1000; i++) {
-                byte[] shortLived = new byte[1024]; // 1 KB, vida curta
+        while (System.nanoTime() < fimEm) {
+            // Pressão de young gen: muitos objetos pequenos e efêmeros.
+            for (int i = 0; i < 2_000; i++) {
+                ring[ringIndex++ & 255] = new byte[1024];
             }
-        }, 0, 1, TimeUnit.MILLISECONDS);
+            ciclos++;
 
-        // Thread 2: a cada 10s, adiciona 50 MB ao Old Gen (simula cache)
-        scheduler.scheduleAtFixedRate(() -> {
-            retainedObjects.add(new byte[50 * 1024 * 1024]); // 50 MB
-            System.out.printf("[%ds] Old Gen: +50MB. Total retido: %d MB%n",
-                System.currentTimeMillis() / 1000 % 1000,
-                retainedObjects.size() * 50);
+            // A cada 10 s, retém 40 MB — pressão de old gen.
+            long agora = System.nanoTime();
+            if (agora >= proximaAdicao) {
+                proximaAdicao = agora + 10_000_000_000L;
+                cache.add(new byte[40 * 1024 * 1024]);
+                System.out.printf("[%5.1fs] cache: %d objetos (~%d MB)%n",
+                    (agora - inicio) / 1e9, cache.size(), cache.size() * 40);
 
-            if (retainedObjects.size() >= 8) {
-                retainedObjects.clear();
-                System.out.println("Cache expirado — objetos liberados");
+                if (cache.size() >= 6) {
+                    cache.clear();
+                    System.out.printf("[%5.1fs] cache expirado — 240 MB liberados%n",
+                        (agora - inicio) / 1e9);
+                }
             }
-        }, 0, 10, TimeUnit.SECONDS);
+        }
 
-        Thread.sleep(300_000); // 5 minutos
-        scheduler.shutdown();
+        System.out.printf("%nFim. %d ciclos de alocação (~%d MB efêmeros).%n",
+            ciclos, (long) ciclos * 2_000 * 1024 / (1024 * 1024));
     }
 }
 ```
 
-### Executar
+### Execução
 
 ```bash
 mvn clean package -q
 
-java -cp target/benchmarks.jar \
-    -Xms256m -Xmx512m \
-    -XX:+UseG1GC \
-    -Xlog:gc*:file=/tmp/gc-demo.log:time,uptime,tags \
-    lab.GCPressureDemo &
+# G1 (default)
+java -Xms256m -Xmx512m \
+     -Xlog:gc*:file=/tmp/gc-g1.log:time,uptime,tags \
+     -cp target/benchmarks.jar lab.GCPressureDemo
 
-# Em outra janela, observar o log em tempo real:
-tail -f /tmp/gc-demo.log | grep -E "Pause|Full|GC\("
+# ZGC — mesmo workload, mesmo heap
+java -Xms256m -Xmx512m -XX:+UseZGC \
+     -Xlog:gc*:file=/tmp/gc-zgc.log:time,uptime,tags \
+     -cp target/benchmarks.jar lab.GCPressureDemo
+
+# Parallel — para ver o outro extremo do trade-off
+java -Xms256m -Xmx512m -XX:+UseParallelGC \
+     -Xlog:gc*:file=/tmp/gc-par.log:time,uptime,tags \
+     -cp target/benchmarks.jar lab.GCPressureDemo
 ```
 
-### Perguntas para Responder
+Em container:
 
-1. Quantos GC Minors por minuto você observa?
-2. Algum Full GC ocorreu? Em que momento (uptime)?
-3. Qual é a duração de pausa p50 e p99 dos Minor GCs?
-4. Mude para ZGC (`-XX:+UseZGC`) e compare as pausas.
+```bash
+docker run --rm --cpus=4 --memory=2g -v "$PWD/out:/out" \
+    --entrypoint java lab-1.1.1 \
+    -Xms256m -Xmx512m -Xlog:gc*:file=/out/gc-g1.log:time,uptime,tags \
+    -cp target/benchmarks.jar lab.GCPressureDemo
+```
 
-### Critério de Sucesso
+### Análise
 
-- Você identifica no log linhas de Pause Young vs. Pause Full.
-- Você calcula o GC overhead dos primeiros 60 segundos.
-- Você observa a diferença de pausa entre G1 e ZGC no mesmo workload.
+```bash
+for f in /tmp/gc-g1.log /tmp/gc-zgc.log /tmp/gc-par.log; do
+  echo "=== $f ==="
+  echo -n "Full GC: "; grep -c "Pause Full" "$f"
+  awk '/Pause/ && match($0, /[0-9]+\.[0-9]+ms/) {
+         t += substr($0, RSTART, RLENGTH-2); n++
+         d = substr($0, RSTART, RLENGTH-2); if (d > max) max = d
+       }
+       END { printf "pausas: %d | total: %.1f ms | maior: %.1f ms\n", n, t, max }' "$f"
+done
+```
 
-> **Medido em:** OpenJDK 21.0.3, 512 MB heap, G1GC. Minor GC: ~8–15/min, pausa ~8–25ms. Full GC: após 8ª adição (~80s), pausa ~180ms. Com ZGC: mesma carga, pausa máxima ~2ms.
+### O que esperar
+
+Números absolutos dependem do seu hardware — o que importa é a **forma** do resultado:
+
+- O G1 deve mostrar muitas pausas curtas de young e, dependendo da pressão, alguma pausa `Mixed` ou `Full`.
+- O ZGC deve mostrar pausas drasticamente menores, e o custo aparece em outro lugar: CPU consumida pelas threads concorrentes.
+- O Parallel deve mostrar as pausas mais longas e, provavelmente, o **menor tempo total de execução dos três** — que é exatamente o trade-off da Tabela 1.3.1-3.
+
+> **Medido:** os números são o que **você** vai obter, não medições pré-colhidas. Anote os seus três resultados lado a lado: eles são o primeiro baseline de GC do curso, e o Módulo 1.3.2 vai usá-los.
+
+### Perguntas para responder
+
+1. Qual é o GC overhead de cada coletor neste workload?
+2. Em qual momento (uptime) as pausas maiores acontecem, e o que estava ocorrendo na aplicação?
+3. O coletor com as menores pausas foi também o que terminou mais rápido? O que isso diz?
+4. Aumente `-Xmx` para 1 GB e repita com o G1. As pausas ficaram mais longas ou mais curtas — e por quê?
+
+A pergunta 4 é a mais importante: ela testa se você internalizou que o custo do copying é proporcional ao que **sobrevive**.
 
 ---
 
 ## 8. Casos Reais
 
-### "O servidor 'trava' por 2 segundos a cada 30 minutos"
+> **Casos compostos para fins didáticos, baseados em padrões recorrentes.**
 
-*Sistema: API de relatórios, Spring Boot, JDK 11, G1GC padrão, heap de 16 GB.*
+### Full GC periódico causado por expiração de cache
 
-Incidente periódico com sintoma: todas as requisições travavam por ~2s exatamente a cada 30 minutos.
+*Sistema: API de relatórios, heap de 16 GB, G1 com configuração default.*
+
+O sintoma: todas as requisições travavam por cerca de dois segundos, em intervalos regulares de trinta minutos.
 
 ```bash
 grep "Pause Full" gc.log
-# [10:00:02] GC(891) Pause Full (G1 Evacuation Failed) 14.2G->7.1G(16G) 2145ms
-# [10:30:02] GC(1247) Pause Full (G1 Evacuation Failed) 14.1G->7.0G(16G) 2089ms
+# GC(891)  Pause Full (G1 Evacuation Failure) 14.2G->7.1G(16G) ~2100ms
+# GC(1247) Pause Full (G1 Evacuation Failure) 14.1G->7.0G(16G) ~2090ms
 ```
 
-`G1 Evacuation Failed` significa que G1 tentou evacuar objetos Young para o Old Gen, mas o Old Gen estava cheio demais. Como fallback, G1 fez um Full GC.
+`G1 Evacuation Failure` significa que o G1 tentou copiar objetos para regiões livres e **não encontrou espaço**. Sem para onde evacuar, ele recorre ao Full GC — que compacta tudo, parando o mundo.
 
-A periodicidade de 30 minutos vinha de um cache com TTL de 30 minutos que expirava e era regenerado completamente, criando um pico de alocação.
+A periodicidade de trinta minutos apontou a causa antes de qualquer outra análise: um cache com TTL de trinta minutos expirava por inteiro e era regenerado de uma vez, produzindo um pico de alocação sobre um old gen já quase cheio.
 
-**Solução:** migrar para ZGC + TTL randomizado entre 25–35 minutos (evitou thundering herd de expiração).
+> **Insight:** é o mesmo raciocínio do Módulo 1.1.2 — **o período de um sintoma tem mais poder diagnóstico que sua amplitude**. Trinta minutos é um número de configuração, não de física.
 
-### "Minor GC de 200ms em serviço com heap pequeno"
+**Correção em duas camadas:** aleatorizar o TTL para dispersar a expiração (eliminando o pico sincronizado) e reavaliar o coletor, já que um heap de 16 GB com requisito de latência é território de ZGC.
 
-*Sistema: serviço REST, heap de 1 GB, muitos objetos retidos no Young Gen por threads lentas.*
+### Pausas de young dez vezes maiores que o esperado
 
-Minor GCs tipicamente duram 10–30ms para heaps de 1 GB. Este serviço tinha pausas de 150–250ms — 10× mais lento que o esperado.
+*Sistema: serviço REST, heap de 1 GB, G1, dependência externa lenta.*
+
+As pausas de young estavam uma ordem de grandeza acima do esperado para um heap desse tamanho. A quebra por fases mostrou onde:
 
 ```bash
 -Xlog:gc+phases=debug:file=gc-phases.log
-
-# Log mostrou:
-# GC(123) Pre Evacuate Collection Set: 0.2ms
-# GC(123) Evacuate Collection Set: 187.3ms  ← lento
-# GC(123) Post Evacuate Collection Set: 1.1ms
+# GC(123) Pre Evacuate Collection Set:   ~0,2 ms
+# GC(123) Evacuate Collection Set:     ~187   ms   ← domina
+# GC(123) Post Evacuate Collection Set:  ~1,1 ms
 ```
 
-A fase de evacuação lenta revelou que muitos objetos "jovens" tinham referências para objetos Old Gen — o card table scan estava varrendo uma porção grande do Old Gen.
+A evacuação domina quando há **muito objeto vivo para copiar** — e o custo do copying é proporcional ao que sobrevive.
 
-**Causa raiz:** threads de processamento lento (latência de 500ms em chamadas externas) mantinham objetos Young vivos por tempo suficiente para o Young Gen encher 3–4 vezes antes de morrer — resultado: Survivor spaces cheios, promoção prematura massiva, Old Gen fragmentado.
+**Causa raiz.** As requisições dependiam de uma chamada externa lenta. Cada requisição em voo mantinha seu grafo de objetos vivo durante toda essa espera, e o Eden enchia várias vezes dentro da duração de uma única requisição. Objetos que deveriam morrer no Eden sobreviviam a coletas sucessivas, enchiam os survivors, e acabavam **promovidos prematuramente** para o old gen — que passou a encher sem que a aplicação retivesse nada de fato.
 
-**Solução:** aumentar o Young Gen (`-XX:NewSize=512m -XX:MaxNewSize=512m`) para acomodar mais objetos antes do GC.
+> **Insight:** a Lei de Little explica a magnitude. Por `N = λ × R` (Módulo 1.1.3), quanto maior a latência `R`, maior o número de requisições em voo — e cada uma delas mantém vivo o seu grafo de objetos. **Latência downstream alta se converte diretamente em mais dados vivos na young generation**, e portanto em coletas mais caras. A degradação do GC era sintoma da lentidão externa, não causa.
+
+**Correção:** aumentar a young generation, para que as requisições tenham tempo de terminar antes de a coleta acontecer — objetos que morrem no Eden custam zero. É a hipótese geracional sendo restaurada: ela não estava errada, estava sendo violada pela latência.
+
+**Lição metodológica:** a primeira hipótese da equipe foi "o GC está lento". A hipótese correta era "o GC está caro porque há muito objeto vivo, e há muito objeto vivo porque o downstream está lento". Tunar o GC teria mascarado a causa.
 
 ---
 
 ## 9. Anti-patterns
 
-### Anti-pattern 1 — Ignorar Full GC
+### Anti-pattern 1 — Não olhar o GC log
 
-Um Full GC ocasional pode não parecer problema se a latência média está boa. Mas um Full GC de 2 segundos em um sistema com p99 SLO de 200ms é uma violação imediata. **Sempre verificar frequência de Full GC no GC log.**
-
-```bash
-grep -c "Pause Full" gc.log  # deve ser 0 em produção saudável
-```
-
-### Anti-pattern 2 — Heap muito grande sem ZGC
-
-Com G1 e heap de 64 GB, um Full GC pode durar 30–60 segundos. Grandes heaps (> 16 GB) exigem coletores concorrentes (ZGC/Shenandoah) para manter pausas curtas.
-
-### Anti-pattern 3 — Ignorar a Frequência de Minor GC
-
-Minor GCs frequentes (> 100/min) indicam alta pressão de alocação — possível "allocation pressure" mesmo que cada pausa seja curta. O custo agregado importa: 100 pausas × 20ms = 2s/min em overhead de GC.
-
-### Anti-pattern 4 — Confiar apenas em `-XX:MaxGCPauseMillis`
-
-`MaxGCPauseMillis` é um *target*, não uma garantia. G1 tenta honrá-lo ajustando o tamanho do Young Gen, mas pode falhar com Humongous allocations, promotion failures ou heap muito cheio.
-
-### Anti-pattern 5 — Heap não Fixo em Produção
+O log tem a resposta antes de qualquer profiler, é barato de habilitar e custa menos de um por cento em produção. Não habilitá-lo é escolher investigar às cegas.
 
 ```bash
-# ❌ Heap variável: -Xms1g -Xmx8g
-# JVM começa com 1 GB e expande conforme necessário
-# Cada expansão tem custo: alocação de OS, inicialização de páginas
-
-# ✅ Heap fixo: -Xms4g -Xmx4g
-# Elimina overhead de resize; JVM reserva tudo no início
-# Garante que OOM ocorre de forma previsível (não após long-running degradation)
+grep -c "Pause Full" gc.log   # zero é o número esperado em produção saudável
 ```
+
+### Anti-pattern 2 — Heap grande com coletor errado
+
+Em coletores que compactam parando o mundo, a pausa de Full GC cresce com o tamanho do heap. Um heap de dezenas de GB com Parallel pode produzir pausas de dezenas de segundos. Heaps grandes com requisito de latência exigem ZGC ou Shenandoah, cujas pausas **não dependem do tamanho do heap**.
+
+### Anti-pattern 3 — Olhar só a duração da pausa, nunca a frequência
+
+Pausas curtas e muito frequentes consomem throughput sem violar nenhum limite individual. Cem pausas de 20 ms por minuto são dois segundos por minuto de aplicação parada — mais de 3% do tempo, e nenhuma delas dispara um alerta baseado em duração.
+
+### Anti-pattern 4 — Tratar `MaxGCPauseMillis` como garantia
+
+É um **alvo**. O G1 ajusta o tamanho da young para tentar cumpri-lo, mas não pode honrá-lo diante de humongous allocations, evacuation failure ou old gen saturado.
+
+E há o efeito contraintuitivo: **reduzir `MaxGCPauseMillis` reduz a young generation**, produzindo coletas mais frequentes e possivelmente mais promoção prematura. Para throughput com G1, o ajuste costuma ser *aumentar* o alvo, não diminuir (Seção 11).
+
+### Anti-pattern 5 — Heap variável em produção
+
+```bash
+# ❌ -Xms512m -Xmx8g
+#    Cada expansão custa commit de memória e zeroing, e o comportamento
+#    do GC muda conforme o heap cresce — sua medição de ontem não vale hoje.
+
+# ✅ -Xms4g -Xmx4g
+```
+
+### Anti-pattern 6 — Tunar o GC para consertar um problema que não é de GC
+
+O caso 2 da Seção 8 é o exemplo: o GC estava caro porque o downstream estava lento. Antes de tocar em qualquer flag, confirme que a causa é o coletor — e não algo a montante que está produzindo objetos vivos demais.
 
 ---
 
 ## 10. Checklist Operacional
 
-### Configuração de Baseline
+### Configuração
 
-- [ ] Heap fixo configurado: `-Xms` = `-Xmx` (elimina resize em produção).
-- [ ] GC logging habilitado com rotação: `-Xlog:gc*:file=gc.log:time,uptime,tags:filecount=5,filesize=20m`.
-- [ ] Coletor adequado selecionado para o SLO de latência (G1 para geral, ZGC para < 10ms p99).
-- [ ] `-XX:MaxGCPauseMillis` configurado (G1): valor baseado em SLO, não no default de 200ms.
+- [ ] Heap fixo: `-Xms` = `-Xmx`
+- [ ] GC log habilitado **com rotação** (`filecount`/`filesize`) e com `time` **e** `uptime`
+- [ ] Coletor escolhido a partir do requisito dominante (latência vs. throughput), não por default
+- [ ] `MaxGCPauseMillis` derivado do SLO, com a consciência de que é alvo e não garantia
+- [ ] Nenhuma flag de tuning copiada sem um mecanismo que a justifique
 
-### Monitoramento em Produção
+### Monitoramento
 
-- [ ] Alertas configurados para: Full GC count > 0/hora, GC overhead > 5%, pausa p99 > SLO.
-- [ ] Métricas expostas via JMX ou JFR: `java.lang:type=GarbageCollector` (count, time por collector).
-- [ ] GC logs retidos por pelo menos 48 horas para correlação com incidentes.
-- [ ] Prometheus GC metrics: `jvm_gc_pause_seconds_*` se usando micrometer.
+- [ ] Alerta para qualquer `Pause Full` em produção
+- [ ] GC overhead calculado e monitorado, não apenas a duração das pausas
+- [ ] Distribuição de pausas (p99), não a média
+- [ ] GC logs retidos tempo suficiente para correlacionar com incidentes
+- [ ] Métricas por coletor expostas via JMX ou Micrometer
 
-### Diagnóstico de Problema de GC
+### Diagnóstico
 
-- [ ] Verificar frequência de Full GC: `grep -c "Pause Full" gc.log`.
-- [ ] Calcular GC overhead: total de ms em pausas / uptime total.
-- [ ] Identificar cause do GC: `G1 Evacuation Failed`, `GCLocker`, `Metadata GC Threshold`, etc.
-- [ ] Verificar se Humongous allocations estão ocorrendo: `grep "Humongous" gc.log`.
-- [ ] Verificar Time-to-Safepoint: `-Xlog:safepoint=info` se pausas inexplicavelmente longas.
-
-### Antes de Adicionar Flags de Tuning
-
-- [ ] Confirmar que o problema é realmente de GC (não CPU, I/O, ou lock contention).
-- [ ] Entender a distribuição de objetos: usar JFR `jdk.ObjectAllocationInNewTLAB` para top allocators.
-- [ ] Medir baseline com GC logging antes e depois de cada mudança (nunca múltiplas flags de uma vez).
-- [ ] Testar com workload representativo de produção (não apenas testes unitários).
+- [ ] Contar Full GCs e identificar a **causa** de cada um
+- [ ] Calcular o GC overhead com awk POSIX (Seção 5)
+- [ ] Conferir se a pausa reportada bate com a sentida pela aplicação; se não, investigar TTSP com `-Xlog:safepoint`
+- [ ] Procurar humongous allocations: `grep -i humongous gc.log`
+- [ ] Verificar `Metadata GC Threshold` como causa — se aparecer, o problema é Metaspace (Módulo 1.2.2)
+- [ ] Antes de tunar: confirmar que o problema é do GC e não algo a montante gerando objetos vivos demais
 
 ---
 
 ## 11. Deep Dive
 
-### 11.1 Promotion Failure vs. Evacuation Failure
+### Promotion failure e evacuation failure
 
-Dois erros distintos, com causas e soluções diferentes:
+Dois nomes para variações do mesmo problema de fundo — o old gen não tem espaço:
 
-**Promotion Failure (Parallel GC / Serial GC):**
-- Ocorre quando objetos promovidos do Young Gen não cabem no Old Gen.
-- Causa Full GC imediato.
-- Diagnóstico: `[GC (Promotion Failed)` no log.
+- **Promotion failure** (Serial, Parallel): objetos promovidos da young não cabem na old. Dispara Full GC.
+- **Evacuation failure** (G1): não há regiões livres para receber os objetos evacuados. O G1 recorre ao Full GC como fallback.
 
-**Evacuation Failure (G1GC):**
-- Ocorre quando G1 não consegue evacuar (copiar) objetos de regiões Young/Old para outras regiões.
-- Causa: Old Gen muito cheio, sem regiões livres para receber evacuados.
-- G1 cai para Full GC como fallback.
-- Diagnóstico: `Pause Full (G1 Evacuation Failed)`.
+Em ambos, aumentar o heap é paliativo. A pergunta é **por que a old encheu**: leak, cache sem limite, ou promoção prematura como no caso 2 da Seção 8.
 
-Diferença crítica: Evacuation Failure é mais tolerável inicialmente (G1 tem mais fallbacks), mas indica o mesmo problema fundamental: Old Gen saturado.
+### SoftReference e a heurística de limpeza
 
-### 11.2 Soft References e o GC
+`SoftReference` só é limpa sob pressão de memória, segundo uma política baseada em tempo desde o último acesso forte:
 
-`SoftReference` só é coletada quando a JVM está sob pressão de memória. Caches implementados com `SoftReference` têm comportamento não-determinístico de GC:
+```
+Uma soft reference é limpa quando fica sem acesso por mais de
+    (MB livres no heap) × SoftRefLRUPolicyMSPerMB   milissegundos
 
-```java
-// Cache com SoftReference — comportamento suspeito
-Map<String, SoftReference<ExpensiveObject>> cache = new HashMap<>();
-
-// SoftReferences são mantidas até quase-OOM
-// Quando o GC as coleta, pode levar a uma "avalanche" de coletas
-// em situações de pressão de memória — piorando o problema
+-XX:SoftRefLRUPolicyMSPerMB tem default 1000.
+Com 500 MB livres: ~500.000 ms, ou cerca de 500 segundos de sobrevida.
 ```
 
-O HotSpot usa a heurística: `SoftReference` sobrevive `(clock - timestamp) <= heap_free_ratio * 1000ms` por MB livre no heap. Com heap 50% livre, uma SoftRef sobrevive ~500s após sua última referenciação forte.
+> **Armadilha:** a consequência é que caches baseados em `SoftReference` são **mais agressivos justamente quando o heap está apertado** — que é quando o cache seria mais útil. Pior, a limpeza tende a acontecer em bloco, produzindo uma avalanche de misses no momento de maior pressão. Para caches de produção, prefira limites explícitos de tamanho (Caffeine e similares) a `SoftReference`.
 
-### 11.3 Finalização e GC
+### Finalização
 
-Objetos com `finalize()` sobreescrito exigem tratamento especial:
-1. Quando o objeto morre, não é coletado imediatamente.
-2. É colocado na **Finalizer queue** (fila de finalização).
-3. O FinalizerThread executa `finalize()` assincronamente.
-4. Apenas no GC **seguinte** o objeto é efetivamente coletado.
+Um objeto com `finalize()` sobrescrito não é coletado quando morre: entra em uma fila, o `FinalizerThread` executa o método, e só na coleta **seguinte** a memória é recuperada. Isso dobra o tempo de vida do objeto e cria uma fila que pode crescer sem controle.
 
-Isso dobra o custo de vida do objeto e cria uma fila que pode crescer sem controle. **`finalize()` está depreciado no JDK 9 e pode ser removido em versões futuras.** Use `java.lang.ref.Cleaner` ou try-with-resources para limpeza determinística.
+> **Específico de versão (JDK 18+):** a **JEP 421** depreciou a finalização **para remoção** e adicionou `--finalization=disabled`, que permite desligá-la e verificar se a aplicação depende dela. `Object.finalize()` já estava depreciado desde o JDK 9. Use `java.lang.ref.Cleaner`, `try-with-resources` ou `Arena` da FFM (Módulo 1.2.1) para liberação determinística.
 
-### 11.4 String Deduplication no G1
+### String deduplication no G1
 
-G1 tem uma feature opt-in que detecta Strings com o mesmo conteúdo e as faz compartilhar o mesmo array `char[]`:
+O G1 pode detectar `String`s com conteúdo idêntico e fazê-las compartilhar o mesmo array interno.
 
 ```bash
-java -XX:+UseG1GC -XX:+UseStringDeduplication \
-     -XX:+PrintStringDeduplicationStatistics \
-     -jar app.jar
+java -XX:+UseStringDeduplication -Xlog:stringdedup*=debug -jar app.jar
+
+# Confirme o default no SEU runtime:
+java -XX:+PrintFlagsFinal -version | grep -i UseStringDeduplication
 ```
 
-Para aplicações que processam muitas Strings similares (ex: microserviços que recebem JSONs com campos repetitivos), pode reduzir uso de heap em 10–30%. O custo é um scan adicional durante o GC concurrent.
+> **Específico de versão:** `-XX:+PrintStringDeduplicationStatistics` foi **removida** na migração para unified logging — as estatísticas hoje saem por `-Xlog:stringdedup*`. `[verificar: o default de UseStringDeduplication no JDK 25 — a documentação Oracle indica desabilitado, mas há publicações recentes afirmando que passou a ser habilitado por default com G1. Confirme com PrintFlagsFinal no seu runtime antes de assumir qualquer um dos dois.]`
 
-### 11.5 Adaptive Sizing: Como G1 Ajusta o Young Gen
+O ganho depende inteiramente do workload: aplicações que processam muitos documentos com campos repetidos ganham bastante; aplicações com strings majoritariamente únicas não ganham nada e ainda pagam o trabalho extra durante a marcação.
 
-G1 ajusta dinamicamente o tamanho do Young Gen entre `G1NewSizePercent` (default: 5%) e `G1MaxNewSizePercent` (default: 60%) do heap. O objetivo: atingir `MaxGCPauseMillis`.
+### Adaptive sizing: como o G1 ajusta a young
 
-```
-Ciclo adaptativo do G1:
-  Pausa > MaxGCPauseMillis → reduz Young Gen (menos objetos para evacuar)
-  Pausa < MaxGCPauseMillis → aumenta Young Gen (menos GCs, maior throughput)
-```
-
-Isso significa que `MaxGCPauseMillis=50` pode resultar em **Young Gen menor** e **GCs mais frequentes** — o oposto do que parece intuitivo. Para maximizar throughput com G1, aumentar `MaxGCPauseMillis` (não diminuir).
-
-### 11.6 GCLocker: Interação com JNI
-
-Quando código JNI "prende" (pins) um array Java via `GetPrimitiveArrayCritical`, o GC não pode mover aquele objeto. Se um GC precisa ocorrer enquanto o array está pinned:
+O G1 dimensiona a young dinamicamente entre `G1NewSizePercent` (default 5%) e `G1MaxNewSizePercent` (default 60%) do heap, mirando `MaxGCPauseMillis`:
 
 ```
-JNI: GetPrimitiveArrayCritical(array)  ← array pinned
-  Outro thread tenta alocar → TLAB cheio → Eden cheio
-  GC precisa ocorrer
-  → GC esperará pelo final da seção crítica JNI
-  → GC log: Pause Young (GCLocker)
+pausa acima do alvo  → REDUZ a young (menos para evacuar por coleta)
+pausa abaixo do alvo → AUMENTA a young (menos coletas, mais throughput)
 ```
 
-Seções JNI críticas longas podem atrasar GCs e acumular pressão de alocação. Diagnóstico: `grep "GCLocker" gc.log`.
+> **Insight:** daí o efeito contraintuitivo mais importante do tuning de G1. Definir `MaxGCPauseMillis=50` não torna o sistema mais rápido — ele encolhe a young, aumenta a frequência de coletas e reduz o tempo que os objetos têm para morrer no Eden, o que pode **aumentar a promoção prematura** e piorar o comportamento do old gen. Para throughput, aumente o alvo.
+
+### GCLocker e código nativo
+
+Quando código nativo prende um array via `GetPrimitiveArrayCritical`, o GC não pode mover aquele objeto. Se uma coleta for necessária nesse intervalo, ela **espera** o fim da seção crítica:
+
+```bash
+grep -i gclocker gc.log
+```
+
+Seções críticas longas atrasam coletas e acumulam pressão de alocação, produzindo pausas maiores quando o GC finalmente roda. É mais um argumento para a FFM API sobre JNI (Módulo 1.2.1, §3).
 
 ---
 
@@ -677,83 +768,130 @@ Seções JNI críticas longas podem atrasar GCs e acumular pressão de alocaçã
 
 ### Básico
 
-**B1:** Execute o `GCPressureDemo` com `-Xmx512m -XX:+UseG1GC` e `-Xlog:gc:stdout:uptime`. Conte quantos GC Minor (Pause Young) ocorrem nos primeiros 60 segundos. Calcule a frequência por minuto.
+**B1 — Contando e medindo**
 
-**B2:** Modifique o `GCPressureDemo` para adicionar objetos de 200 MB em vez de 50 MB, e reduza o heap para `-Xmx512m`. O que acontece? Identifique no log se ocorre um Pause Full e qual é a cause reportada.
+Execute o `GCPressureDemo` com G1 e `-Xmx512m`. Quantas pausas de young ocorreram? Qual o GC overhead do período? Use o script da Seção 5.
 
-**B3:** Execute a mesma carga com três coletores diferentes:
-```bash
-java -XX:+UseSerialGC ...
-java -XX:+UseParallelGC ...
-java -XX:+UseG1GC ...
-```
-Registre a pausa máxima observada em cada caso. O que explica as diferenças?
+**B2 — Provocando o Full GC**
+
+Modifique o cache do lab para reter blocos maiores (por exemplo 150 MB) mantendo `-Xmx512m`. Um `Pause Full` aparece? Qual é a **causa** reportada entre parênteses, e o que ela significa?
+
+**B3 — Três coletores**
+
+Rode a mesma carga com Serial, Parallel e G1. Registre a maior pausa e o tempo total de execução de cada um. Qual teve as menores pausas? Qual terminou mais rápido? Por que não é o mesmo?
+
+---
 
 ### Intermediário
 
-**I1:** Usando `-Xlog:gc+phases=debug`, identifique qual fase do G1 Minor GC (Pre-Evacuate, Evacuate, Post-Evacuate) domina o tempo de pausa na sua execução. Por que essa fase específica é dominante?
+**I1 — Qual fase domina**
 
-**I2:** Configure `-XX:MaxGCPauseMillis=50` para o G1 e execute o `GCPressureDemo`. Compare:
-- Frequência de GC com `MaxGCPauseMillis=50` vs. `MaxGCPauseMillis=500`
-- Pausa p99 em cada caso
-Explique o trade-off que você observou.
+Com `-Xlog:gc+phases=debug`, descubra qual fase da coleta de young consome mais tempo na sua execução. Por que essa fase domina, e o que aconteceria com ela se você dobrasse o Eden?
 
-**I3:** Simule um ClassLoader leak (do módulo 1.2.2) e observe como ele afeta o GC: crie 20 ClassLoaders com 100 classes cada, sem fechar. Habilite `-Xlog:gc*:file=gc-cl-leak.log`. Você observa algum `Metadata GC Threshold` como cause de GC? Por quê?
+**I2 — O trade-off do alvo de pausa**
+
+Rode com `-XX:MaxGCPauseMillis=50` e depois com `500`. Compare frequência de coletas, pausa p99 e tempo total. O resultado bate com sua intuição inicial? Explique com o mecanismo da Seção 11.
+
+**I3 — Metaspace no GC log**
+
+Reproduza o `LeakSimulator` do Módulo 1.2.2 com `-Xlog:gc*` habilitado e `-XX:MaxMetaspaceSize=64m`. Alguma coleta aparece com causa `Metadata GC Threshold`? Por que o GC do **heap** é acionado por pressão no **Metaspace**?
+
+---
 
 ### Avançado
 
-**A1:** Implemente um micro-benchmark JMH que mede a latência de alocação em três cenários:
-1. Objetos de 100 bytes (cabe no TLAB facilmente)
-2. Objetos de 500 KB (TLAB típico é 1 MB, mas pode causar flush)
-3. Objetos de 5 MB (Humongous Object — vai direto para Old Gen)
+**A1 — Custo de alocação por tamanho**
 
-Use `-prof gc` no JMH para ver o GC overhead de cada benchmark. Reporte as diferenças em ns/op e em GC overhead.
+Escreva um benchmark JMH comparando alocação de objetos de 100 bytes, de 500 KB e de 5 MB (humongous com regiões pequenas). Use `-prof gc`. Reporte ns/op e taxa de alocação, e explique as diferenças pelo caminho de alocação de cada faixa.
 
-**A2:** Usando JFR com o evento `jdk.ObjectAllocationInNewTLAB` e `jdk.ObjectAllocationOutsideTLAB`, identifique os top 5 tipos de objetos por bytes alocados em uma aplicação Spring Boot durante um load test de 60 segundos. Para cada tipo, proponha uma estratégia de redução de alocação.
+**A2 — Quem aloca**
 
-**A3:** Investigue o impacto do write barrier em sua aplicação: compile o mesmo código com `-XX:+UseG1GC` (write barriers ativos) e com `-XX:+UseEpsilonGC` (sem write barriers, sem GC). Use JMH para medir a diferença de throughput em um benchmark que faz muitas escritas de referências (ex: preencher um `ArrayList` com objetos). O overhead do write barrier é quanto percent?
+Com `jdk.ObjectAllocationSample`, identifique os maiores alocadores de uma aplicação sob carga por 60 segundos. Para os três primeiros, proponha uma redução — e diga como você **validaria** que ela funcionou.
+
+**A3 — O custo do write barrier**
+
+Meça o overhead do write barrier comparando um benchmark com muitas escritas de referência sob G1 e sob Epsilon. Que cuidados o benchmark precisa ter para que a comparação seja honesta, e por que Epsilon impõe uma restrição severa ao desenho do teste?
+
+---
+
+<details>
+<summary>Gabarito — clique para expandir</summary>
+
+**B1:** O procedimento é `grep -c "Pause Young" gc.log` para a contagem e o script awk da Seção 5 para o total. O **GC overhead** é `tempo total em pausa ÷ uptime` — extraia o uptime da última linha do log, já que ele está no prefixo de cada entrada (é por isso que a Seção 5 insiste em incluir `uptime` no formato). Valores absolutos variam com o hardware; o que se espera nesta carga é overhead baixo, na casa de poucos por cento, com dezenas a centenas de pausas curtas. Se o seu overhead passar de dez por cento, a carga sintética está mais agressiva que o hardware suporta — reduza o laço interno.
+
+**B2:** Com blocos de 150 MB em um heap de 512 MB, o cache sozinho ocupa a maior parte do heap depois de três adições, e a evacuação passa a não encontrar regiões livres. A causa esperada é **`G1 Evacuation Failure`** — o G1 tentou copiar objetos para regiões livres, não encontrou espaço, e recorreu ao Full GC como fallback. Pode aparecer também `Allocation Failure` ou, em heaps muito apertados, blocos de 150 MB podem ser tratados como **humongous** (se maiores que metade da região, o que depende do `G1HeapRegionSize` calculado), exigindo regiões contíguas — o que agrava o problema. A leitura correta não é "o Full GC é o problema": é que o Full GC é o **sintoma** de um old gen que não tem para onde crescer.
+
+**B3:** *Menores pausas:* G1, por coletar incrementalmente por regiões e respeitar um alvo. *Termina mais rápido:* provavelmente Parallel. Não é o mesmo coletor porque **latência e throughput são objetivos em conflito**. O Parallel usa todas as threads disponíveis para coletar de uma vez, sem trabalho concorrente, sem barreiras caras e sem o overhead de gerenciar regiões — o que maximiza trabalho útil por unidade de tempo, ao custo de parar o mundo por mais tempo de cada vez. O G1 e o ZGC distribuem esse mesmo custo ao longo da execução, em fatias menores, e pagam por isso com barreiras e CPU concorrente. O Serial fica atrás dos dois em heap multi-core, porque coleta com uma thread só. A conclusão prática é a da Tabela 1.3.1-3: pausa curta não é uma virtude absoluta, é um requisito que se compra com throughput.
+
+**I1:** A fase dominante é a **evacuação** (`Evacuate Collection Set`), porque é onde os objetos vivos são efetivamente copiados — e o custo do copying é proporcional ao **volume de dados vivos**, não ao tamanho da região. *Se você dobrasse o Eden:* cada coleta ficaria mais espaçada, dando mais tempo para os objetos morrerem antes dela. Como a fração que sobrevive tende a cair, o volume vivo por coleta pode **não** dobrar — pode até diminuir. O resultado típico é menos coletas, cada uma com pausa semelhante ou menor, e overhead total menor. Esse é o motivo pelo qual "aumentar o Young Gen" é uma das poucas intervenções de GC que melhora latência e throughput ao mesmo tempo, quando há memória disponível para isso.
+
+**I2:** Com `MaxGCPauseMillis=50`, o G1 **encolhe** a young para conseguir evacuar menos por coleta: o resultado é coletas mais frequentes, pausa individual menor, e overhead total possivelmente **maior**. Com `500`, a young cresce, as coletas ficam mais raras e cada pausa é mais longa, mas o overhead total tende a cair. O resultado contraria a intuição de que "menor alvo de pausa = sistema mais rápido" — ele só significa "pausas menores", que é outra coisa. E há um efeito de segunda ordem que importa mais: com a young encolhida, os objetos têm menos tempo para morrer no Eden, o que **aumenta a promoção prematura** e pressiona o old gen, podendo levar a Mixed GCs mais frequentes ou a evacuation failure. É o mecanismo do caso 2 da Seção 8, provocado por configuração em vez de por latência externa.
+
+**I3:** Sim, deve aparecer `Metadata GC Threshold` como causa. O motivo é que **o Metaspace não é coletado isoladamente**: a única maneira de liberar metadados é descarregar classes, e descarregar classes exige provar que os ClassLoaders correspondentes estão inalcançáveis — o que só se sabe percorrendo o grafo de objetos do **heap** (Módulo 1.2.2). Por isso, quando o Metaspace cruza seu limiar, a JVM dispara uma coleta do heap com essa causa, na esperança de tornar loaders inalcançáveis e recuperar Metaspace. No cenário do `LeakSimulator` com a lista estática retendo instâncias, essas coletas **não recuperam nada** — e o sintoma é uma sequência de GCs com causa `Metadata GC Threshold` que não reduzem o Metaspace. Esse padrão, isolado, já é o diagnóstico de ClassLoader leak.
+
+**A1:** Estrutura: três `@Benchmark` alocando `byte[100]`, `byte[500*1024]` e `byte[5*1024*1024]`, cada um consumindo o resultado com `Blackhole` (sem isso, a escape analysis elimina a alocação — a mesma armadilha do lab desta seção). Rode com `-prof gc` e reporte `gc.alloc.rate` e `gc.alloc.rate.norm` junto do ns/op. *Diferenças esperadas e por quê:* (i) 100 bytes cabe folgadamente no TLAB — o custo é um incremento de ponteiro, e o ns/op fica na ordem de poucos nanossegundos; (ii) 500 KB provavelmente excede o espaço restante no TLAB e, dependendo do tamanho do TLAB, pode ir pelo caminho lento a cada alocação, com sincronização no Eden compartilhado; (iii) 5 MB, com regiões pequenas, é **humongous**: vai direto para regiões contíguas do old gen, não passa pelo Eden, não se beneficia da coleta de young e pode disparar coletas por falta de contiguidade. O ns/op cresce entre as faixas, mas o dado mais informativo é o `gc.alloc.rate.norm`, que mostra bytes alocados por operação e confirma que você está medindo o que pensa estar medindo.
+
+**A2:** Use `jfr print --events jdk.ObjectAllocationSample` e agregue por `objectClass`, somando `weight` — o evento é amostrado com throttling, então o peso é a estimativa de bytes, não a contagem bruta. *Estratégias típicas por tipo:* arrays de `byte`/`char` dominando geralmente apontam para buffers de I/O ou serialização, onde a correção é reutilização via pool ou streaming em vez de materialização; muitas `String` intermediárias sugerem concatenação em laço ou formatação desnecessária; muitos objetos de wrapper (`Integer`, `Long`) indicam boxing em caminho quente, resolvível com coleções primitivas. *Como validar* — que é o ponto do exercício: estabeleça o baseline com `gc.alloc.rate` (JMH) ou com a taxa de alocação do JFR **antes** da mudança, aplique **uma** alteração, e compare a mesma métrica depois, verificando também que a latência não regrediu em outro lugar (Módulo 1.1.1). Reduzir alocação sem medir a taxa antes e depois é otimização por fé.
+
+**A3:** O desenho: um benchmark que preenche uma estrutura com referências a objetos (muitas escritas de referência, que é o que aciona o write barrier), rodado sob `-XX:+UseG1GC` e sob `-XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC`. *Cuidados para a comparação ser honesta:* (i) as escritas precisam ser de **referência**, não de primitivo — barriers só existem para referências; (ii) o resultado precisa ser consumido, senão a escrita é eliminada; (iii) o heap deve ser idêntico e fixo nas duas execuções; (iv) o G1 vai executar coletas durante a medição e o Epsilon não, então o tempo do G1 inclui trabalho de GC que **não** é write barrier — para isolar o barrier, é preciso descontar o tempo de pausa (via `-prof gc` ou GC log) do total, ou dimensionar o teste para caber sem coleta alguma. *A restrição severa do Epsilon:* ele **não coleta**. Quando o heap acaba, a JVM encerra com `OutOfMemoryError`. Isso limita o benchmark ao volume total que cabe no heap, o que impede medições longas e obriga a calibrar iterações e tamanho de heap com cuidado. É também por isso que a comparação G1 vs. Epsilon dá um **limite superior** do custo do barrier, e não uma medida limpa: você está comparando "com barriers e com GC" contra "sem barriers e sem GC".
+
+</details>
 
 ---
 
 ## 13. Resumo Executivo
 
-- A Generational Hypothesis — a maioria dos objetos morre jovem — é a base empírica que permite GCs modernos serem eficientes: coletando com alta frequência apenas a região jovem (Young Gen), onde há muito lixo, e raramente a região velha (Old Gen).
-- Os três algoritmos base são Mark-Sweep (fragmenta, não move), Mark-Compact (compacta, lento por mover), e Copying (sem fragmentação, usa 50% do espaço); cada GC moderno combina esses algoritmos por região/geração.
-- O ciclo Young Gen (GC Minor) envolve TLAB → Eden → Survivors; quando Eden esgota, STW copia objetos vivos para o Survivor seguinte ou promove para Old Gen.
-- O write barrier é inserido pelo JIT em cada escrita de referência para manter o Card Table atualizado, permitindo que o GC Minor não precise escanear o Old Gen inteiro.
-- Safe points são mecanismo pelo qual todas as threads param em estado seguro para STW; o Time-to-Safepoint (TTSP) não aparece na pausa reportada no GC log, mas contribui para a latência real.
-- G1 divide o heap em regiões de tamanho fixo e realiza Concurrent Marking paralelamente à aplicação, pagando ~5–10% de overhead de CPU em troca de pausas menores e mais previsíveis.
-- `G1 Evacuation Failed` indica Old Gen sem espaço para receber evacuados — causa Full GC como fallback; o evento mais custoso, que deve ser zero em produção saudável.
-- Humongous Objects (> 50% do tamanho de região G1) são alocados direto no Old Gen, não beneficiam do GC Minor, e causam fragmentação de regiões.
-- ZGC realiza marcação e compactação **completamente concorrentes**, atingindo pausas < 2ms independentemente do tamanho do heap — ao custo de ~10–15% de overhead de CPU e memória adicional para load barriers.
-- O diagnóstico de problemas de GC começa sempre pelo GC log: frequência de Full GC, GC overhead total, e a cause de cada coleta são os três indicadores primários.
+- **A hipótese geracional é uma observação empírica, não um teorema:** a maioria dos objetos morre jovem, e é isso que torna barato coletar uma região recente com frequência. Ela **falha** em caches, pools e sistemas com latência downstream alta — reconhecer a falha é parte do diagnóstico.
+- **O custo do copying é proporcional ao que sobrevive, não ao que foi alocado.** Coletar um Eden grande com 99% de mortalidade custa quase o mesmo que coletar um pequeno. "Alocar muito" não é o problema; **sobreviver muito** é.
+- **Os três algoritmos base:** mark-sweep (não move, fragmenta), mark-compact (compacta, caro por mover), copying (sem fragmentação, reserva espaço). Todo coletor real combina os três por região e geração.
+- **No baseline 25, ZGC é generacional por definição** — `-XX:+ZGenerational` não existe mais (JEP 490, JDK 24) — e **Shenandoah generacional é product** (JEP 521). Comparativos anteriores ao JDK 23 precisam ser refeitos.
+- **Pausa curta é um requisito, não uma virtude universal:** ZGC e Shenandoah compram pausas sub-milissegundo com barreiras e CPU concorrente. Em batch sem SLO de latência, o Parallel entrega mais trabalho por hora.
+- **Escrever uma referência nunca é só escrever uma referência:** o write barrier mantém a card table, e o do G1 (SATB pre-barrier mais post-barrier com fila) é substancialmente mais caro que o esquema clássico.
+- **O Time-To-SafePoint não entra na pausa reportada no log.** Se o log diz 16 ms e o cliente sente 200 ms, investigue TTSP com `-Xlog:safepoint` antes de tunar o coletor.
+- **`MaxGCPauseMillis` é alvo, não garantia — e reduzi-lo pode piorar tudo:** ele encolhe a young, aumenta a frequência de coletas e reduz o tempo que os objetos têm para morrer no Eden, elevando a promoção prematura.
+- **Full GC deve ser zero em produção saudável.** `G1 Evacuation Failure` significa old gen sem espaço para receber evacuados; aumentar o heap é paliativo, a pergunta é por que a old encheu.
+- **A causa entre parênteses no log é o campo mais informativo:** `Evacuation Failure`, `Metadata GC Threshold`, `GCLocker` e `System.gc()` levam a quatro investigações completamente diferentes.
+- **Latência downstream se converte em custo de GC:** por `N = λ × R`, mais requisições em voo significa mais objetos vivos na young. GC caro é frequentemente sintoma de lentidão em outro lugar — tunar o coletor mascara a causa.
 
 ---
 
 ## 14. Próximo Módulo
 
-**[Módulo 1.3.2 — Lendo GC Logs: Unified Logging e Interpretação de Pausas]**
+### Conexão com o Módulo 1.3.2
+
+Este módulo construiu o vocabulário: minor, mixed e full; evacuação; promoção; marcação concorrente; as causas. O **Módulo 1.3.2 — Lendo GC Logs: Unified Logging e Interpretação de Pausas** transforma esse vocabulário em prática de leitura, campo a campo.
 
 ### O que você aprenderá
 
-- O formato completo do Unified Logging do JDK 9+ e como decodificar cada campo.
-- Como correlacionar eventos no GC log com métricas de latência da aplicação.
-- Como identificar os padrões de log associados a cada modo de falha: Evacuation Failed, Humongous allocations, Metaspace GC, GCLocker, promoção prematura.
-- Scripts e ferramentas para análise automatizada de GC logs (GCEasy, GCViewer, `grok`).
-- Como usar `-Xlog:gc+phases` para diagnosticar qual fase de GC está sendo lenta.
+- O formato completo do unified logging e o significado de cada campo, tag e nível.
+- Como correlacionar eventos do GC log com a latência observada pela aplicação.
+- A assinatura em log de cada modo de falha: evacuation failure, humongous allocation, pressão de Metaspace, GCLocker, promoção prematura.
+- Análise automatizada — o que ferramentas de análise de log entregam e onde elas erram.
+- `-Xlog:gc+phases` para descobrir qual fase domina uma pausa.
 
-### Evolução de Conhecimento
+### Evolução de conhecimento
 
-No módulo atual você aprendeu os algoritmos e mecanismos internos do GC. No 1.3.2, o foco é na **observabilidade**: como ler os sinais que o GC emite e traduzir em diagnósticos acionáveis. Os conceitos de Minor GC, Mixed GC, Full GC, Evacuation Failed aprendidos aqui serão o vocabulário necessário para interpretar os logs.
+**Tabela 1.3.1-7 — Do mecanismo à leitura**
 
-| Conceito de 1.3.1 | Como evolui em 1.3.2 |
+| Conceito em 1.3.1 | Como evolui em 1.3.2 |
 |---|---|
-| Minor GC / Major GC / Full GC | Identificar no log exatamente qual ocorreu e quando |
-| `G1 Evacuation Failed` | Diagnóstico da cause no log + sequência de eventos que levou a ela |
-| Concurrent Marking phases | Leitura de fases individuais com `-Xlog:gc+phases=debug` |
-| GC overhead como métrica | Cálculo automatizado a partir do log + alertas |
-| Humongous Objects | Identificar no log alocações Humongous e correlacionar com pressão de GC |
+| Minor / Mixed / Full GC | Identificar qual ocorreu, quando e por quê, direto no log |
+| `G1 Evacuation Failure` | A sequência de eventos que leva até ela, visível no log |
+| Fases de marcação concorrente | Leitura de fases individuais com `gc+phases=debug` |
+| GC overhead como métrica | Cálculo automatizado, alertas e correlação com incidentes |
+| Humongous objects | Reconhecer a assinatura de log e ligá-la a picos de pausa |
 
 ---
 
-*Referências: Oracle GC Tuning Guide JDK 21, JEP 439 (Generational ZGC), Aleksey Shipilëv — "Garbage Collection in Java" (JVMLS 2016), OpenJDK source — `g1CollectedHeap.cpp`, `cardTableBarrierSet.cpp`.*
+### Leitura adicional canônica
+
+| Fonte | Tipo | Por que ler |
+|---|---|---|
+| Oracle — *HotSpot Virtual Machine Garbage Collection Tuning Guide* (JDK 25) | Docs | Referência oficial de ergonomia, algoritmos e flags de todos os coletores da Tabela 1.3.1-3. |
+| JEP 439 — "Generational ZGC" | JEP | Por que a geração foi adicionada ao ZGC e o que ela mudou nas barreiras. |
+| JEP 490 — "ZGC: Remove the Non-Generational Mode" | JEP | A remoção que torna obsoleta boa parte do material de ZGC anterior ao JDK 24. |
+| JEP 521 — "Generational Shenandoah" | JEP | O status do Shenandoah no baseline 25. |
+| Richard Jones, Antony Hosking, Eliot Moss — *The Garbage Collection Handbook* (2ª ed., 2023) | Livro | A referência teórica dos três algoritmos base, com o rigor que este módulo resume. |
+| Aleksey Shipilëv — *JVM Anatomy Quarks* #3 (GC Design and Pauses), #4 (TLAB Allocation), #13 (Intergenerational Barriers) | Blog | Exatamente os três mecanismos das Seções 3 e 4, com metodologia reproduzível. |
+| Charlie Hunt & Binu John — *Java Performance*, capítulos de GC | Livro | A hipótese geracional com dados empíricos de aplicações reais. |
+| Monica Beckwith — *JVM Performance Engineering* (2024) | Livro | G1 e coletores modernos por quem trabalhou neles. |

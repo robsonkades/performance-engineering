@@ -1,9 +1,10 @@
 # Módulo 1.5.2 — Threads, Thread Pools e Virtual Threads
 
-> **Pré-requisitos:** Módulo 1.5.1 (JMM Foundations), Módulo 1.2.1 (Mapa da JVM)
+> **Pré-requisitos:** [Módulo 1.5.1 — JMM Foundations], [Módulo 1.2.1 — Mapa da JVM], [Módulo 1.1.3 — Latência, Throughput e Little's Law]
 > **Tempo estimado:** 4–5 horas
 > **Pilar:** 5 — Concorrência & Java Memory Model
 > **Nível:** 1 — Foundations
+> **Baseline:** OpenJDK 25 LTS (HotSpot). Diferenças relevantes contra 21 e 17 são sinalizadas — este módulo tem várias, porque o JDK 24 mudou a regra mais citada da área.
 
 ---
 
@@ -11,852 +12,757 @@
 
 ### Qual problema isso resolve
 
-A maioria dos serviços Java usa o modelo **thread-per-request**: cada requisição ocupa uma thread durante toda sua execução — enquanto espera I/O de banco, resposta de API, ou leitura de disco, a thread existe mas não produz trabalho. Esse modelo tem um teto físico: cada thread de plataforma consome ~1 MB de stack, e o kernel suporta dezenas de milhares de threads antes de degradar em context switches.
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.**
 
-Em março de 2023, uma plataforma de e-commerce viu o p99 do serviço de checkout saltar de 120 ms para 4.200 ms sob carga de Black Friday. O diagnóstico inicial apontou CPU alta — mas `top` mostrava apenas 40% de utilização. Um thread dump revelou 800 threads em `WAITING`, todas presas aguardando conexões de banco. O problema não era CPU: era **threading model impedance mismatch**. As 800 threads ocupavam ~800 MB apenas em stacks, e a maioria ficava bloqueada 95% do tempo.
+Um serviço de checkout começou a devolver `503` sob pico sazonal. O primeiro diagnóstico apontou CPU — o alerta era de saturação —, mas o `top` do host mostrava utilização em torno de 40%. Adicionaram réplicas; a taxa de erro caiu proporcionalmente ao número de instâncias e voltou a subir no pico seguinte.
+
+O thread dump resolveu em trinta segundos o que três dias de dashboards não resolveram: a grande maioria das threads estava em `WAITING`, todas no mesmo frame, esperando conexão do pool de banco. O serviço não estava sem CPU. Estava sem **threads disponíveis para esperar**.
+
+Esse é o custo estrutural do modelo *thread-per-request*: cada requisição ocupa uma thread de plataforma durante toda a sua vida, inclusive nos 95% do tempo em que ela não faz nada além de aguardar I/O. Como cada thread custa ~1 MB de stack e uma entidade escalonável no kernel, existe um teto físico para quantas requisições simultâneas o processo aguenta — e esse teto quase nunca coincide com o limite de CPU.
+
+O ponto do módulo: **thread é um recurso caro e finito, e o dimensionamento dele é uma conta, não um palpite**. E, desde o JDK 21, existe uma alternativa que muda a natureza do teto — sem eliminar a necessidade de fazer a conta.
 
 ### Por que isso importa
 
-Threads são a unidade fundamental de paralelismo na JVM. Entender seu custo, ciclo de vida, e as diferenças entre threads de plataforma e Virtual Threads é essencial porque:
+**Tabela 1.5.2-1 — O que degenera sem o modelo**
 
-- Thread pools subdimensionados causam filas, latência alta e erros 503.
-- Thread pools superdimensionados causam thrashing de context switch e OOM.
-- Virtual Threads (GA no JDK 21) eliminam o teto de 1 MB/thread — mas introduzem novas armadilhas.
-- O sizing incorreto de pools é a causa mais comum de regressões de performance em produção.
-
-### Impacto real em produção
-
-| Sintoma | Causa raiz provável |
+| Situação | Consequência |
 |---|---|
-| p99 alto com CPU baixa | Thread pool subdimensionado; threads bloqueadas em I/O |
-| OOM com `java.lang.OutOfMemoryError: unable to create native thread` | Threads demais; -Xss muito alto |
-| CPU alta com pouco throughput | Context switch thrashing; threads demais disputando cores |
-| Virtual Threads sem melhoria após migração | Pinning por `synchronized` em biblioteca legada |
-| ThreadLocal com leak de memória | Pool de objetos em ThreadLocal com Virtual Threads |
+| Pool subdimensionado | Fila cresce, latência sobe pela espera e não pelo serviço; `503` com CPU ociosa |
+| Pool superdimensionado | Context switch thrashing, footprint de stacks, e o gargalo apenas se desloca para o recurso a jusante |
+| `Executors.newFixedThreadPool` em produção | Fila ilimitada: a memória cresce em silêncio até o `OutOfMemoryError` |
+| Migração para virtual threads sem auditar o downstream | O gargalo muda de lugar; o pool de conexões vira o novo teto e a latência não melhora |
+| `ThreadLocal` com objeto caro sob virtual threads | Um objeto por thread deixa de ser um custo limitado quando threads passam a ser milhões |
+| `jstack` em aplicação com virtual threads | O dump sai quase vazio e a conclusão é a oposta da realidade |
 
 ### Sintomas comuns
 
-- Thread dump mostra centenas de threads em `WAITING (parking)` no mesmo stack frame.
-- Métricas mostram `thread.pool.queue.size` crescendo indefinidamente sob carga.
-- JFR mostra eventos `jdk.VirtualThreadPinned` frequentes.
-- Heap dump mostra milhares de objetos pesados referenciados por `ThreadLocal` entries.
+- Latência p99 alta com utilização de CPU baixa e estável.
+- `thread.pool.queue.size` crescendo monotonicamente sob carga e nunca drenando.
+- `OutOfMemoryError: unable to create native thread` — que não é falta de heap.
+- Throughput que **cai** ao aumentar o tamanho do pool.
+- Após migrar para virtual threads, nenhuma melhora — e nenhum evento `jdk.VirtualThreadPinned` no JFR, o que descarta a explicação mais citada.
 
 ---
 
 ## 2. Fundamentos Conceituais
 
-### Definições fundamentais
+### As duas coisas que se chamam "thread"
 
-**Thread de plataforma (OS thread):** entidade do kernel do sistema operacional que representa uma sequência de execução. Mapeamento 1:1 entre objeto `Thread` Java e thread do kernel (`pthread` no Linux). Tem stack dedicado alocado fora do heap Java (tamanho controlado por `-Xss`).
+**Thread de plataforma.** Um `java.lang.Thread` mapeado 1:1 para uma thread do kernel (`pthread` no Linux). Tem stack nativa dedicada, fora do heap, dimensionada por `-Xss`. É escalonada pelo kernel, aparece em `ps -T`, e existe independentemente de estar fazendo algo.
 
-**Virtual Thread (Project Loom, JDK 21+):** thread Java gerenciada pela JVM, mapeada M:N para threads de plataforma chamadas **carrier threads**. Stack armazenada no heap Java como objetos GC-managed (`StackChunk`). Custo de criação ~100× menor que thread de plataforma.
+**Virtual thread.** Um `java.lang.Thread` gerenciado pela JVM, multiplexado M:N sobre um conjunto pequeno de threads de plataforma chamadas **carrier threads**. Sua stack vive no heap Java, como objetos `StackChunk` sujeitos ao GC. Não é conhecida pelo kernel. Foi finalizada no **JDK 21 (JEP 444)**.
 
-**Carrier thread:** thread de plataforma do `ForkJoinPool` interno da JVM que executa Virtual Threads. Por padrão, uma por núcleo de CPU.
+A diferença que importa não é "leve" versus "pesada". É **quem decide quando ela para de executar**:
 
-**Continuation:** mecanismo que permite suspender e retomar a execução de uma Virtual Thread. Quando uma VT bloqueia em I/O, sua stack é serializada como continuation no heap e a carrier fica livre.
+- A thread de plataforma é despejada pelo kernel, de forma preemptiva, a qualquer momento.
+- A virtual thread cede a carrier **cooperativamente**, e apenas em pontos específicos: quando executa uma operação bloqueante que a JVM sabe interceptar — I/O de socket via NIO, `Thread.sleep`, `LockSupport.park`, aquisição de locks de `java.util.concurrent`, e — desde o JDK 24 — entrada em `synchronized` e `Object.wait`.
 
-**Thread pool (ThreadPoolExecutor):** gerenciador de um conjunto reutilizável de threads de plataforma. Evita o custo de criação/destruição de threads por requisição.
+Dessa assimetria decorre tudo: por que virtual threads resolvem I/O e não resolvem CPU, e por que pinning existe.
 
-**Pinning:** estado em que uma Virtual Thread não pode ser desmontada da carrier mesmo bloqueada — ocorre dentro de blocos `synchronized` que bloqueiam (JDK ≤ 23) ou em chamadas JNI bloqueantes.
+### Definições
 
-### Terminologia técnica
+**Carrier thread.** Thread de plataforma que executa virtual threads. Pertencem a um `ForkJoinPool` dedicado da JVM — **não** o `commonPool()`. Por default há uma carrier por núcleo disponível.
 
-| Termo | Significado |
-|---|---|
-| `corePoolSize` | Mínimo de threads mantidas vivas mesmo ociosas |
-| `maximumPoolSize` | Teto de threads simultâneas no pool |
-| `keepAliveTime` | Tempo que threads acima de core ficam ociosas antes de terminar |
-| `workQueue` | Fila de tarefas pendentes entre produtor e workers |
-| `RejectedExecutionHandler` | Política quando fila cheia e pool no máximo |
-| Context switch | Troca de thread em execução: salva/restaura estado de CPU |
-| Mount/unmount | Associar/desassociar uma Virtual Thread de uma carrier |
-| `StackChunk` | Objeto heap que armazena frames da stack de uma VT suspensa |
-| `ScopedValue` | Alternativa ao `ThreadLocal` para Virtual Threads (JDK 21+) |
+**Mount / unmount.** Associar e desassociar uma virtual thread de uma carrier. No unmount, os frames da stack da VT são copiados para o heap; no mount, de volta para a stack da carrier.
 
-### Classificações importantes
+**Continuation.** O mecanismo de baixo nível que permite suspender e retomar uma pilha de execução. Virtual thread é uma continuation com um escalonador em cima.
 
-**Por custo de criação:**
+**Pinning.** Estado em que uma virtual thread bloqueia **sem** conseguir liberar a carrier. A carrier fica ocupada sem fazer trabalho, e a capacidade efetiva do scheduler diminui.
 
-| Tipo | Tempo de criação | Memória (stack) | Gerenciado por |
-|---|---|---|---|
-| Thread de plataforma | ~50–100 µs | ~512 KB–1 MB | Kernel (OS) |
-| Virtual Thread | ~0.5–2 µs | ~1–10 KB (inicial) | JVM / heap |
-| Thread de pool (reuso) | ~0.5–1 µs | Já alocada | ThreadPoolExecutor |
+> **Específico de versão (JDK 24+, JEP 491):** até o JDK 23, bloquear dentro de um bloco `synchronized` — ou em `Object.wait()` — causava pinning, porque o monitor era registrado na thread de plataforma e não na virtual thread. **A partir do JDK 24 isso deixou de ser verdade:** os monitores passaram a ser associados à virtual thread, que agora pode desmontar bloqueada dentro de `synchronized`, esperando para entrar em um, ou em `Object.wait()`. No baseline deste curso, **`synchronized` não faz pinning**. Toda a orientação de 2021–2023 do tipo "troque `synchronized` por `ReentrantLock` para evitar pinning" está obsoleta, e a propriedade `jdk.tracePinnedThreads` que a acompanhava foi **removida** no JDK 24 — setá-la é aceito em silêncio e não faz nada.
 
-**Por modelo de agendamento:**
+**As causas residuais de pinning no baseline** são duas, e nenhuma delas se resolve trocando primitiva de lock:
 
-| Modelo | Quem agenda | Exemplos |
+1. **Frames nativos na pilha** — quando há um método nativo ou um downcall FFM entre o ponto de bloqueio e a base da pilha da VT. A JVM não sabe copiar frames nativos para o heap.
+2. **Inicializadores de classe** — bloquear dentro de um `<clinit>` em execução.
+
+A ferramenta para detectar é o evento JFR `jdk.VirtualThreadPinned`, e a Seção 5 mostra a armadilha do seu threshold.
+
+### Thread pool: o vocabulário do `ThreadPoolExecutor`
+
+**Tabela 1.5.2-2 — Parâmetros e o que realmente controlam**
+
+| Parâmetro | Controla | Erro comum |
 |---|---|---|
-| 1:1 (kernel threads) | Sistema operacional | Threads de plataforma Java |
-| M:N (green threads) | Runtime da linguagem | Virtual Threads, goroutines Go |
-| N:1 (cooperative) | Runtime single-threaded | Node.js event loop |
+| `corePoolSize` | Threads mantidas vivas mesmo ociosas | Confundir com "mínimo garantido de paralelismo" |
+| `maximumPoolSize` | Teto de threads | Supor que o pool cresce com a carga — ver Seção 4 |
+| `keepAliveTime` | Ociosidade tolerada acima do core | Aplicar ao core sem `allowCoreThreadTimeOut` |
+| `workQueue` | Fila entre produtor e workers | Usar ilimitada, e com isso desativar `maximumPoolSize` |
+| `RejectedExecutionHandler` | Política quando não há para onde ir | Deixar no default e não tratar a exceção |
 
-**Políticas de rejeição do ThreadPoolExecutor:**
+**Tabela 1.5.2-3 — Políticas de rejeição**
 
-| Política | Comportamento | Quando usar |
+| Política | Comportamento | Quando faz sentido |
 |---|---|---|
-| `AbortPolicy` (default) | Lança `RejectedExecutionException` | Quando falha deve ser explícita |
-| `CallerRunsPolicy` | Produtor executa a tarefa ele mesmo | Backpressure natural |
-| `DiscardPolicy` | Descarta silenciosamente | Métricas não-críticas |
-| `DiscardOldestPolicy` | Descarta a tarefa mais antiga da fila | Tarefas com validade temporal |
+| `AbortPolicy` (default) | Lança `RejectedExecutionException` | Quando a falha deve ser explícita e propagada |
+| `CallerRunsPolicy` | O produtor executa a task | Backpressure natural: desacelera a origem |
+| `DiscardPolicy` | Descarta em silêncio | Telemetria não crítica — e só com métrica do descarte |
+| `DiscardOldestPolicy` | Descarta a mais antiga da fila | Tasks com validade temporal (cotações, posições) |
 
 ---
 
 ## 3. Base Teórica
 
-### Lei de Little aplicada a thread pools
+### Little's Law aplicada a pools
 
-A Lei de Little (vista no módulo 1.1.3) tem aplicação direta em thread pools:
+A relação vista no Módulo 1.1.3 dá o dimensionamento diretamente:
 
 ```
 L = λ × W
 
-L = número médio de requisições no sistema (threads ocupadas + fila)
+L = requisições simultaneamente no sistema (em execução + na fila)
 λ = taxa de chegada (req/s)
-W = tempo médio no sistema (latência média por requisição)
+W = tempo de permanência (latência total, incluindo espera)
 
-Exemplo:
-  λ = 500 req/s
-  W = 100ms = 0.1s
-  L = 500 × 0.1 = 50 threads necessárias em média
-
-Para suportar picos (×3):
-  L_peak = 1500 × 0.1 = 150 threads
+Exemplo:  λ = 500 req/s,  W = 100 ms = 0,1 s
+          L = 500 × 0,1 = 50 requisições simultâneas
 ```
 
-**Consequência prática:** o tamanho do pool deve ser calculado pela combinação de throughput esperado e latência média, não por uma regra de polegar.
+Cinquenta é o número de requisições **em voo**, não necessariamente o de threads. Se cada requisição ocupa uma thread durante todo o seu W — que é o modelo thread-per-request — então são 50 threads em média, e o pool precisa disso mais folga para picos.
 
-### Fórmula de sizing de Goetz
+> **Insight:** a lei se aplica em qualquer camada, e é aí que ela paga. Se o serviço tem `λ = 500 req/s` e cada requisição faz uma query de 40 ms, então o **pool de conexões** precisa de `500 × 0,04 = 20` conexões em média. Dimensionar o pool de threads sem dimensionar o de conexões apenas move a fila de lugar — e a fila que se move para dentro do driver JDBC é muito mais difícil de observar.
 
-Brian Goetz propõe em *Java Concurrency in Practice*:
+### A fórmula de Goetz
+
+Para dimensionar por utilização de CPU em vez de por concorrência:
 
 ```
-N_threads = N_cpu × U_target × (1 + W/C)
+N_threads = N_cpu × U_alvo × (1 + W/C)
 
-N_cpu    = availableProcessors()
-U_target = utilização desejada de CPU (0.0–1.0)
-W        = tempo médio aguardando (I/O, lock, rede)
-C        = tempo médio usando CPU
+N_cpu   = núcleos disponíveis
+U_alvo  = utilização de CPU desejada (0,0–1,0)
+W       = tempo médio de espera por requisição (I/O, lock, rede)
+C       = tempo médio de CPU por requisição
 
-Exemplo (serviço REST com DB):
-  N_cpu = 8 cores
-  U_target = 0.80 (80%)
-  W = 50ms (latência DB)
-  C = 5ms (processamento Java)
-  
-  N = 8 × 0.80 × (1 + 50/5) = 8 × 0.80 × 11 = 70 threads
+Exemplo: 8 núcleos, U = 0,80, W = 50 ms, C = 5 ms
+         N = 8 × 0,80 × (1 + 50/5) = 8 × 0,80 × 11 = 70 threads
 ```
 
-**Limitação crítica:** essa fórmula assume que o downstream (banco, API) suporta N_threads conexões simultâneas. Se o pool de conexões do banco tem 10 slots, o pool de threads upstream não deve exceder 10 sem backpressure explícita — o excedente apenas acumula na fila do banco.
+> **Armadilha:** a fórmula pressupõe que o recurso a jusante aguenta `N_threads` chamadas simultâneas. Se o pool de conexões tem 10 slots, subir o pool de threads para 70 não produz 70 queries em paralelo — produz 10 queries e 60 threads bloqueadas esperando conexão, com todo o custo de memória e escalonamento e nenhum ganho. **A fórmula dá um teto superior, não um alvo.** O alvo é o menor entre o resultado dela e a capacidade real do downstream.
 
-### Lei de Amdahl e paralelismo de threads
-
-A Lei de Amdahl define o speedup máximo de paralelização:
+### Amdahl e o teto de paralelismo
 
 ```
 Speedup(N) = 1 / (S + (1-S)/N)
 
-S = fração serial (não paralelizável)
-N = número de threads/cores
+S = fração serial do trabalho
 
-Exemplo:
-  S = 0.10 (10% do código é serial: inicialização, logging)
-  N = 8 threads
-  Speedup = 1 / (0.10 + 0.90/8) = 1 / 0.2125 ≈ 4.7×
-
-  Mesmo com N → ∞:
-  Speedup_max = 1/S = 1/0.10 = 10×
+S = 0,10 e N = 8  →  1 / (0,10 + 0,90/8) ≈ 4,7×
+N → ∞             →  1/S = 10×  (teto absoluto)
 ```
 
-**Implicação para threads:** adicionar threads além de certo ponto não traz ganho — e adiciona overhead de sincronização e context switch. Para workloads I/O-bound, S é baixo (maior parte da "serialização" é espera), então Virtual Threads eliminam a barreira de S sem aumentar paralelismo de CPU.
+Para trabalho CPU-bound, isso limita o ganho de adicionar threads e é a razão de pools de CPU serem dimensionados por número de núcleos. Para trabalho I/O-bound, a leitura é diferente: o tempo de espera não é "serial" no sentido de Amdahl — é tempo em que **nenhuma** CPU está sendo usada. É exatamente aí que as virtual threads atuam: elas não aumentam o paralelismo de CPU, elas removem o custo de manter uma espera.
 
-### Teoria de filas: utilização e latência
+### Filas: por que 80% de utilização já dói
 
-A teoria M/M/c (chegadas Poisson, serviço exponencial, c servidores) prevê:
+Para uma fila M/M/1, o tempo de espera em fila em múltiplos do tempo de serviço é:
 
 ```
-U = λ / (c × μ)     (utilização por servidor)
+W_fila / W_serviço = ρ / (1 - ρ)      ρ = utilização
 
-Onde μ = 1/W_service (taxa de serviço por thread)
-
-Quando U → 1.0 (pool saturado):
-  Latência de fila → ∞ (exponencialmente)
-
-Regra prática:
-  U < 0.70: latência de fila negligível
-  U = 0.80: latência de fila = ~2× tempo de serviço
-  U = 0.90: latência de fila = ~9× tempo de serviço
-  U > 0.95: sistema instável sob variação normal de carga
+ρ = 0,50  →  1,0×
+ρ = 0,70  →  2,3×
+ρ = 0,80  →  4,0×
+ρ = 0,90  →  9,0×
+ρ = 0,95  →  19,0×
 ```
 
-**Conclusão:** manter pool com headroom de 30% é crítico para absorver bursts sem degradação exponencial de latência.
+**Tabela 1.5.2-4 — Utilização e comportamento**
+
+| ρ | Espera em fila | Leitura operacional |
+|---|---|---|
+| < 0,70 | até ~2,3× | Absorve picos; latência dominada pelo serviço |
+| 0,80 | ~4× | Já é a espera que domina a latência |
+| 0,90 | ~9× | Qualquer variação de carga degrada a cauda |
+| > 0,95 | ~19× e explodindo | Instável: a fila não drena entre picos |
+
+A curva é hiperbólica, não linear — a diferença entre 90% e 95% de utilização é maior que a diferença entre 50% e 90%. Daí a regra de manter headroom de ~30%: não é conservadorismo, é ficar do lado esquerdo da assíntota. Com múltiplos servidores (M/M/c) as constantes melhoram, mas a forma da curva é a mesma.
 
 ---
 
 ## 4. Funcionamento na JVM
 
-### Criação de thread de plataforma
+### O custo de uma thread de plataforma
 
-Quando você chama `new Thread(r).start()`:
+`new Thread(r).start()` desencadeia:
 
-1. JVM chama `pthread_create()` no Linux (ou `CreateThread()` no Windows).
-2. Kernel aloca stack do kernel (~8–64 KB) e stack de usuário (~512 KB–1 MB, controlado por `-Xss`).
-3. Thread entra no scheduler do kernel como entidade agendável.
-4. Context switch tem custo de salvar/restaurar ~16 registradores de propósito geral + registradores FPU/SIMD.
-5. Custo típico de context switch: 1–10 µs dependendo de CPU, pressão de cache, e carga do scheduler.
+1. `pthread_create` no Linux (`CreateThread` no Windows).
+2. Alocação da stack de usuário — **1 MB por default** em Linux x86-64 e aarch64 (`ThreadStackSize = 1024` KB), ajustável por `-Xss`. A memória é reservada virtualmente e materializada por demanda.
+3. Alocação de estruturas do kernel, incluindo a stack de kernel (~8–16 KB).
+4. Registro da thread como entidade escalonável.
 
-```
-Memória por thread de plataforma:
-  Stack Java (-Xss):   512 KB (default em JDK 11+)
-  Stack kernel:        ~8–64 KB (não configurável)
-  Thread metadata OS:  ~2–4 KB
-  JVM Thread object:   ~300 bytes no heap
-  ─────────────────────────────────────────
-  Total estimado:      ~520 KB – 1.1 MB
+```bash
+# Confirme o default da sua plataforma antes de fazer qualquer conta de footprint:
+java -XX:+PrintFlagsFinal -version | grep ThreadStackSize
 ```
 
-### ThreadPoolExecutor: algoritmo interno de criação
+**Tabela 1.5.2-5 — Orçamento por thread de plataforma**
+
+| Componente | Ordem de grandeza | Observação |
+|---|---|---|
+| Stack de usuário (`-Xss`) | 1 MB reservado | Virtual; o RSS cresce com a profundidade real usada |
+| Stack de kernel | ~8–16 KB | Não configurável |
+| Metadados do kernel | ~2–4 KB | `task_struct` e afins |
+| Objeto `Thread` no heap | centenas de bytes | Desprezível frente ao resto |
+
+O número que assusta — 1 MB × N threads — é **espaço de endereçamento reservado**, não RSS. Uma thread que usa 40 KB de pilha ocupa 40 KB de RAM. Ainda assim o teto existe: cada thread é uma entidade escalonável, e alguns milhares delas degradam o escalonador e o footprint de forma perceptível.
+
+### `ThreadPoolExecutor`: a regra que quase ninguém acerta
 
 ```java
-// Simplificação do algoritmo de submit():
+// Simplificação fiel de ThreadPoolExecutor.execute():
 if (workerCount < corePoolSize) {
-    addWorker(command, true);   // cria nova thread, executa imediatamente
+    addWorker(command, true);            // 1. abaixo do core: cria thread
 } else if (workQueue.offer(command)) {
-    // enfileira; cria thread apenas se pool ficou vazio
+    // 2. core cheio: ENFILEIRA (não cria thread)
     if (workerCount == 0) addWorker(null, false);
 } else if (!addWorker(command, false)) {
-    // fila cheia E não pode criar mais → rejeitar
-    reject(command);
+    // 3. fila REJEITOU: só agora cria thread acima do core
+    reject(command);                     // 4. no teto: aplica a política
 }
 ```
 
-**Estados de worker threads:**
-- `RUNNING`: executando tarefa — consome CPU.
-- `WAITING` em `workQueue.take()`: idle, aguardando tarefa — não consome CPU mas existe no kernel.
-- `TIMED_WAITING` em `workQueue.poll(keepAlive)`: idle com timeout — será terminada se não receber tarefa.
+> **Armadilha:** o pool **enfileira antes de crescer**. Ele só cria thread acima de `corePoolSize` quando a fila **recusa** a task. Com `new ThreadPoolExecutor(10, 50, ..., new ArrayBlockingQueue<>(100))`, o pool permanece em 10 threads até haver 100 tasks acumuladas — e só então começa a caminhar para 50. Se você dimensionou 50 threads esperando elasticidade sob carga, o que você tem é um pool de 10 com uma fila de 100 na frente, e latência de fila que ninguém explicou. E o caso extremo é o mais comum: **`Executors.newFixedThreadPool(n)` usa `LinkedBlockingQueue` ilimitada**, que nunca recusa — logo `maximumPoolSize` é configuração morta e a fila cresce até o `OutOfMemoryError`. Para elasticidade real, `SynchronousQueue` (que recusa sempre que não há worker livre) com `maximumPoolSize` dimensionado.
 
-### Virtual Threads: mecanismo de continuation
+### Virtual threads: mount, unmount e o scheduler
 
-Quando uma Virtual Thread faz uma operação bloqueante cooperativa (socket I/O via NIO, `LockSupport.park()`, `Thread.sleep()`):
+Quando uma virtual thread executa uma operação bloqueante interceptável:
 
 ```
-1. VirtualThread.park() é chamado
-2. JVM serializa a stack da VT como objetos StackChunk no heap
-3. VT é desmontada da carrier (unmount)
-4. Carrier fica livre para executar outra VT
-5. Evento de I/O ocorre (Selector/epoll notifica)
-6. VT é agendada de volta no ForkJoinPool do scheduler
-7. VT é montada em qualquer carrier disponível (mount)
-8. Stack é restaurada dos StackChunks
-9. Execução continua do ponto exato de suspensão
+1. A JVM captura a continuation da VT
+2. Os frames da stack são copiados para objetos StackChunk no heap
+3. A VT é desmontada (unmount) — a carrier fica livre imediatamente
+4. A carrier pega a próxima VT da sua deque e continua trabalhando
+5. O evento externo ocorre (epoll, timer, unpark)
+6. A VT volta à fila do scheduler
+7. Uma carrier qualquer a monta (mount): os frames voltam para a stack
+8. A execução continua exatamente do ponto de suspensão
 ```
 
 ```
-ForkJoinPool (scheduler de VTs)
-┌──────────────────────────────────────────────────┐
-│  RunQueue: [VT-1, VT-7, VT-23, ...]              │
-│                                                   │
-│  Carrier-1 ────→ VT-4 (rodando)                  │
-│  Carrier-2 ────→ VT-9 (rodando)                  │
-│  Carrier-3 ────→ VT-15 (rodando)                 │
-│  Carrier-4 ────→ idle                            │
-│                                                   │
-│  Heap: StackChunk[VT-1], StackChunk[VT-7], ...   │
-│        (VTs suspensas esperando I/O)              │
-└──────────────────────────────────────────────────┘
+ForkJoinPool dedicado (scheduler de virtual threads)
+┌──────────────────────────────────────────────────────────┐
+│  Carrier-0 ──→ VT-4   (executando)                       │
+│  Carrier-1 ──→ VT-9   (executando)                       │
+│  Carrier-2 ──→ VT-15  (executando)                       │
+│  Carrier-3 ──→ ociosa → rouba da deque de outra carrier  │
+│                                                           │
+│  No heap: StackChunk[VT-1], StackChunk[VT-7], ...        │
+│           (milhares de VTs suspensas aguardando I/O —     │
+│            custo de heap, custo zero de kernel)           │
+└──────────────────────────────────────────────────────────┘
 ```
 
-### Pinning: quando VTs não podem ser desmontadas
+O scheduler usa work-stealing: cada carrier tem sua própria deque, e uma carrier ociosa rouba trabalho de outra. Isso evita um ponto único de sincronização.
 
-Uma VT fica **pinned** (presa na carrier) em dois cenários:
+> **Insight:** o modelo explica de uma vez as duas metades da recomendação. Em trabalho **I/O-bound**, cada bloqueio libera a carrier, e um punhado de carriers atende milhares de requisições em voo — o teto deixa de ser threads e passa a ser heap e recurso a jusante. Em trabalho **CPU-bound**, a VT nunca chega a um ponto de unmount: ela ocupa a carrier de ponta a ponta, e o resultado é idêntico a um pool fixo de N threads, com o custo adicional do agendamento. Virtual threads não criam paralelismo; elas eliminam o custo de esperar.
 
-**1. Bloco `synchronized` bloqueante (JDK ≤ 23):**
-
-A implementação de `synchronized` usa o monitor associado ao OS thread (carrier). Quando a VT bloqueia dentro de `synchronized`, ela não pode soltar a carrier sem soltar o monitor — que é do OS thread, não da VT.
+### Pinning no baseline
 
 ```java
-// JDK 21-23: causa pinning
-public synchronized void method() {
-    Thread.sleep(10);  // VT bloqueada + carrier presa
+// JDK 21–23: isto causava pinning — a VT bloqueava sem liberar a carrier
+public synchronized String fetch() throws InterruptedException {
+    Thread.sleep(50);
+    return "dados";
 }
 
-// JDK 24+ (JEP 491): synchronized reworked — não causa mais pinning
-// Monitores agora associados à VT, não à carrier
+// JDK 24+ (JEP 491): o monitor pertence à virtual thread.
+// O mesmo código desmonta normalmente. Nenhuma mudança de código foi necessária.
 ```
 
-**2. Código nativo (JNI) bloqueante:**
+O que **ainda** prende a carrier no JDK 25 é a presença de frames nativos entre o bloqueio e a base da pilha: JNI e downcalls FFM. A JVM não tem como serializar frames nativos para o heap, então a continuation não pode ser capturada.
 
-JNI não tem mecanismo de yield cooperativo. Qualquer chamada nativa que bloqueia mantém a carrier presa indefinidamente. Isso inclui drivers JDBC antigos com sockets nativos.
+Quando ocorre pinning e a VT bloqueia, o scheduler tenta **compensar** criando carriers adicionais, até o limite de `jdk.virtualThreadScheduler.maxPoolSize` (default 256). Isso mitiga, mas não resolve: acima desse teto, a concorrência efetiva volta a ser limitada por threads de plataforma — que é exatamente o que se queria evitar. Esse mecanismo de compensação é o que o laboratório da Seção 7 usa para tornar o efeito mensurável.
 
-### HotSpot: otimizações de JIT para threads
+### O que o C2 faz com locks
 
-O C2 JIT pode:
-- **Eliminar locks desnecessários**: se análise de escape prova que um objeto não escapa da thread, `synchronized` é eliminado.
-- **Lock coarsening**: mesclar vários `synchronized` consecutivos no mesmo monitor em um único lock maior.
-- **Lock elision**: com `-XX:+EliminateLocks` (default on), remove locks provadamente não-compartilhados.
-- **Biased locking** (JDK ≤ 14): otimizava para threads que obtêm o mesmo lock repetidamente. Removido no JDK 15+ (JEP 374) — overhead de revogação superava benefício com VTs.
+**Tabela 1.5.2-6 — Otimizações de lock no baseline**
+
+| Otimização | O que faz | Estado no JDK 25 |
+|---|---|---|
+| Lock elision | Remove `synchronized` sobre objeto que a escape analysis prova não escapar | Ativa (`-XX:+EliminateLocks`, default `true`) |
+| Lock coarsening | Funde blocos `synchronized` adjacentes sobre o mesmo monitor | Ativa |
+| Biased locking | Otimizava aquisições repetidas pela mesma thread | **Removida** |
+
+> **Específico de versão:** biased locking foi **deprecado e desabilitado por default no JDK 15 (JEP 374)**, e o código foi **removido no JDK 18 (JDK-8256425)**. A justificativa foi a complexidade de manutenção do caminho de revogação em `synchronizer.cpp` e no mark word, que deixou de compensar em workloads modernos, nos quais múltiplas threads disputam os mesmos monitores e o custo de revogação passou a dominar. Não teve relação com virtual threads — a decisão é anterior a elas. Implicação prática: código single-threaded com muitos locks pode ter tido pequena regressão; código multi-thread típico, neutro ou positivo.
 
 ---
 
 ## 5. Ferramentas e Instrumentação
 
-### Thread dump: análise de estado
+### Thread dump: `jcmd`, não `jstack`
+
+> **Armadilha:** **`jstack` não lista virtual threads.** Não é que ele as liste de forma incompleta ou demore: elas simplesmente não aparecem. Em uma aplicação com um milhão de VTs, o `jstack` produz um dump curto contendo as carriers e as threads de plataforma do runtime — e a leitura natural desse dump ("só 20 threads, está tudo tranquilo") é o oposto do que está acontecendo.
 
 ```bash
-# Via jcmd (recomendado — suporta Virtual Threads):
+# Correto — inclui virtual threads, agrupadas por escopo:
 jcmd <pid> Thread.dump_to_file -format=json /tmp/threads.json
 jcmd <pid> Thread.dump_to_file -format=text /tmp/threads.txt
 
-# Via jstack (clássico — Virtual Threads podem não aparecer completamente):
-jstack <pid> > /tmp/threads.txt
+# Distribuição de estados a partir do JSON:
+jq -r '.threadDump.threadContainers[].threads[]?.state' /tmp/threads.json \
+  | sort | uniq -c | sort -rn
 
-# Contar threads por estado:
-grep "java.lang.Thread.State:" /tmp/threads.txt | sort | uniq -c | sort -rn
-
-# Output típico que indica problema de pool:
-#  483 java.lang.Thread.State: WAITING (parking)   ← quase todas esperando
-#   15 java.lang.Thread.State: RUNNABLE
-#    2 java.lang.Thread.State: TIMED_WAITING
+# Onde as threads estão paradas (top-frame das bloqueadas):
+jq -r '.threadDump.threadContainers[].threads[]?
+       | select(.state=="WAITING" or .state=="TIMED_WAITING")
+       | .stack[0]' /tmp/threads.json | sort | uniq -c | sort -rn | head
 ```
 
-**Limitação:** `jstack` em aplicações com milhões de Virtual Threads pode demorar e gerar arquivo enorme. Use `-format=json` com `jcmd` para parsing programático.
+Para threads de plataforma, `jstack` continua válido — e o padrão a procurar é o do caso de abertura: centenas de linhas idênticas em `WAITING` no mesmo frame.
 
-### JFR: eventos de thread e Virtual Thread
+### JFR: eventos de virtual thread
 
 ```bash
-# Recording com profile settings (inclui eventos de thread):
-jcmd <pid> JFR.start name=threads settings=profile duration=60s filename=/tmp/threads.jfr
-
-# Analisar pinning (o mais importante para VTs):
-jfr print --events jdk.VirtualThreadPinned /tmp/threads.jfr
-
-# Eventos relevantes:
-# jdk.VirtualThreadStart      — VT iniciada
-# jdk.VirtualThreadEnd        — VT terminada
-# jdk.VirtualThreadPinned     — VT ficou pinned (stack trace incluído)
-# jdk.VirtualThreadSubmitFailed — scheduler rejeitou nova VT
-# jdk.JavaMonitorEnter        — contenção em synchronized
-# jdk.JavaMonitorWait         — thread em wait()
+jcmd <pid> JFR.start name=vt settings=profile duration=120s filename=/tmp/vt.jfr
+jfr print --events jdk.VirtualThreadPinned /tmp/vt.jfr
 ```
 
-**Flag para log de pinning sem JFR:**
-```bash
--Djdk.tracePinnedThreads=full    # stack trace completo no stderr
--Djdk.tracePinnedThreads=short   # apenas localização (classe:linha)
-```
+**Tabela 1.5.2-7 — Eventos relevantes**
 
-### Métricas JMX para thread pools
+| Evento | Significado | Habilitado por default |
+|---|---|---|
+| `jdk.VirtualThreadStart` / `End` | Ciclo de vida da VT | Não (alto volume) |
+| `jdk.VirtualThreadPinned` | VT bloqueou sem liberar a carrier — com stack trace | **Sim**, threshold 20 ms |
+| `jdk.VirtualThreadSubmitFailed` | O scheduler recusou o agendamento | Sim |
+| `jdk.ThreadPark` | Espera em `j.u.c.` — pools, filas, semáforos | Sim, com threshold |
+| `jdk.JavaMonitorEnter` | Bloqueio entrando em `synchronized` | Sim, com threshold |
+
+> **Armadilha:** `jdk.VirtualThreadPinned` tem **threshold de 20 ms**. Pinning mais curto — que, repetido milhões de vezes, é exatamente o que arruína o throughput — **não gera evento nenhum**. Um JFR limpo não é prova de ausência de pinning. Para investigar, baixe o limiar explicitamente:
+> ```bash
+> jfr configure --input profile.jfc --output vt.jfc jdk.VirtualThreadPinned#threshold=1ms
+> java -XX:StartFlightRecording=settings=vt.jfc,filename=/tmp/vt.jfr -jar app.jar
+> ```
+
+E a ferramenta que **não** existe mais: `-Djdk.tracePinnedThreads` foi removida no JDK 24 junto com o JEP 491. A propriedade continua sendo aceita na linha de comando sem erro, e não produz absolutamente nada — o pior modo de falha possível para uma ferramenta de diagnóstico, porque a ausência de saída é lida como ausência de problema.
+
+### Métricas de pool
 
 ```java
 ThreadPoolExecutor pool = (ThreadPoolExecutor) executor;
 
-// Métricas críticas para alertas:
-int active     = pool.getActiveCount();      // threads executando agora
-int queued     = pool.getQueue().size();     // tarefas na fila (alerta se cresce)
-int poolSize   = pool.getPoolSize();         // threads atuais no pool
-int maxSeen    = pool.getLargestPoolSize();  // high watermark histórico
-long completed = pool.getCompletedTaskCount(); // total completadas
-
-// Utilização calculada:
-double utilization = (double) active / pool.getMaximumPoolSize();
-// Alertar se utilization > 0.80 por mais de 30s
+int active    = pool.getActiveCount();       // executando agora
+int queued    = pool.getQueue().size();      // ← a métrica que antecipa o incidente
+int poolSize  = pool.getPoolSize();          // threads existentes
+int largest   = pool.getLargestPoolSize();   // marca d'água histórica
+long done     = pool.getCompletedTaskCount();
 ```
 
-```java
-// Registrar em Micrometer (Spring Boot Actuator):
-ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-Metrics.gauge("vt.active.tasks", activeTaskCounter); // contador próprio necessário
-// newVirtualThreadPerTaskExecutor não expõe métricas de pool — instrumentar manualmente
-```
+A métrica que antecipa é `queued`: a fila cresce **antes** de a latência subir, porque a latência de fila é consequência do acúmulo. `active/maximumPoolSize` é a utilização a manter abaixo de 0,7–0,8 pela Tabela 1.5.2-4.
 
-### async-profiler: wall-clock profiling de threads bloqueadas
+Com `Executors.newVirtualThreadPerTaskExecutor()` não há pool para medir — não existe `getActiveCount()`. Se você precisa saber quantas requisições estão em voo, precisa contar você mesmo (um `LongAdder` incrementado na entrada e decrementado na saída), ou usar o semáforo de limitação de concorrência da Seção 6 como ponto de medição.
+
+### async-profiler: onde as threads passam o tempo
 
 ```bash
-# Wall-clock profiling (inclui threads bloqueadas em I/O — essencial para diagnosticar onde threads passam o tempo):
-./profiler.sh -e wall -t -d 30 -f wall.html <pid>
+# Wall-clock: inclui tempo bloqueado — é o modo certo para este diagnóstico
+./asprof -e wall -t -d 30 -f wall.html <pid>
 
-# Lock contention profiling:
-./profiler.sh -e lock -d 30 -f locks.html <pid>
-
-# Virtual Threads com async-profiler 3.0+:
-./profiler.sh -e wall --vtid -d 30 -f vt-wall.html <pid>
-# --vtid: mostra IDs de Virtual Threads em vez de carriers
+# Contenção de lock:
+./asprof -e lock -d 30 -f locks.html <pid>
 ```
 
-**Interpretando wall-clock flamegraph:**
-- Frames largos com `LockSupport.park` → threads bloqueadas em lock/I/O.
-- Frames largos com `Object.wait` → threads em `wait()`.
-- Se a maioria das threads está em estado de bloqueio → considerar Virtual Threads.
+O `-t` (`--threads`) separa as stacks por thread. Nas versões 3.x, as stacks de virtual threads são suportadas em todos os modos e aparecem agrupadas sob um nó `<Virtual threads>` — não há uma opção para atribuir cada stack a uma VT individual, e para essa granularidade a ferramenta é o JFR.
+
+Na leitura do flame graph de wall-clock: frames largos em `LockSupport.park` indicam espera em `j.u.c.` (pool, fila, semáforo, conexão); frames largos em `Object.wait` indicam espera por notificação; se a maior parte do tempo de parede está em bloqueio e a CPU está ociosa, o diagnóstico é o do caso de abertura.
 
 ---
 
 ## 6. Metodologia Prática
 
-### Processo de diagnóstico de problema de threading
+### Do sintoma à causa
 
 ```
-1. OBSERVAR sintoma
-   ├── Latência alta com CPU baixa → threads bloqueadas
-   ├── OOM "unable to create native thread" → threads demais
-   ├── CPU alta com throughput baixo → context switch thrashing
-   └── VTs sem melhoria → verificar pinning
+1. CLASSIFICAR
+   ├── p99 alto + CPU baixa ................... threads bloqueadas / pool pequeno
+   ├── OOM "unable to create native thread" ... threads demais ou ulimit baixo
+   ├── CPU alta + throughput baixo ............ context switching / pool grande demais
+   ├── Fila crescendo sem drenar .............. λ > capacidade: problema de capacidade
+   └── VT sem melhora ......................... o gargalo está a jusante (ver passo 3)
 
-2. COLETAR evidências
-   ├── Thread dump: distribuição de estados
-   ├── JFR 60s: eventos de monitor + VirtualThreadPinned
-   └── async-profiler wall-clock: onde threads passam o tempo
+2. COLETAR
+   ├── jcmd Thread.dump_to_file -format=json   (jstack NÃO serve com VTs)
+   ├── JFR 60–120 s com threshold ajustado
+   └── async-profiler -e wall -t
 
-3. IDENTIFICAR bottleneck
-   ├── Pool subdimensionado → aumentar pool ou migrar para VTs
-   ├── Pinning frequente → substituir synchronized por ReentrantLock
-   ├── ThreadLocal leak → remover ou converter para ScopedValue
-   └── Fila unbounded → adicionar limite + política de rejeição
+3. LOCALIZAR O TETO REAL
+   ├── Quantas requisições em voo? .................... Little: L = λ × W
+   ├── Quantas o pool de threads permite? ............. maximumPoolSize
+   ├── Quantas o pool de CONEXÕES permite? ............ HikariCP maximumPoolSize
+   ├── Quantas o serviço a jusante aceita? ............ rate limit, quota
+   └── O menor desses números É o teto. Os outros são decoração.
 
-4. CORRIGIR com medição
-   ├── Antes: medir p50/p99/p999 + thread pool metrics
-   ├── Aplicar fix
-   └── Depois: confirmar melhoria com mesmo benchmark
+4. CORRIGIR
+   ├── Teto em threads + trabalho I/O-bound ........... virtual threads
+   ├── Teto em threads + trabalho CPU-bound ........... pool = núcleos; não há mais o que extrair
+   ├── Teto no downstream ............................. dimensionar downstream + backpressure
+   └── Fila ilimitada ................................. fila limitada + política de rejeição
 
-5. VALIDAR em produção
-   └── Monitorar por 30min após deploy com métricas de pool + latência
+5. VALIDAR
+   └── p50/p99/p99.9 antes e depois, sob a MESMA carga, com fila e utilização registradas
 ```
 
-### Fluxo de decisão: qual modelo de threading usar
+### Qual modelo de threading usar
 
-```
-Qual é o perfil do workload?
-│
-├─ I/O-bound (>80% do tempo em espera de I/O)
-│   └─ Virtual Threads (newVirtualThreadPerTaskExecutor)
-│       └─ Verificar: biblioteca faz pinning? → substituir synchronized
-│
-├─ CPU-bound (>80% do tempo em processamento)
-│   └─ ThreadPoolExecutor com N = availableProcessors()
-│       └─ Ou ForkJoinPool.commonPool() para tasks independentes
-│
-├─ Misto (I/O + CPU significativos)
-│   └─ Virtual Threads para I/O + CompletableFuture com pool CPU para compute
-│
-└─ Streaming / long-running (tasks que duram minutos)
-    └─ Platform threads com pool fixo pequeno
-        └─ VTs têm overhead de mount/unmount em loops tight sem yield
-```
+**Tabela 1.5.2-8 — Matriz de decisão**
 
-### Configuração recomendada para serviços REST (JDK 21+)
+| Perfil | Escolha | Justificativa |
+|---|---|---|
+| I/O-bound (>80% em espera) | `newVirtualThreadPerTaskExecutor()` | O bloqueio deixa de custar uma thread |
+| CPU-bound | Pool fixo com `availableProcessors()` | O teto é Amdahl; VT não acrescenta nada |
+| Misto | VT para o fluxo de requisição, pool dedicado para o trecho de CPU | Isola o trabalho de CPU do escalonamento das carriers |
+| Tasks longas com pouco bloqueio | Threads de plataforma | Sem pontos de unmount, VT vira overhead |
+| Trabalho com JNI/FFM bloqueante | Pool de plataforma dedicado | Pinning residual: a carrier ficaria presa |
+
+### Configuração para serviços HTTP
 
 ```java
-// Spring Boot 3.2+ (mais simples):
+// Spring Boot 3.2+
 // application.properties:
-spring.threads.virtual.enabled=true
-// Configura automaticamente Tomcat/Jetty/Undertow para usar VTs
+//   spring.threads.virtual.enabled=true
 
-// Manual (qualquer framework):
-ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+// Qualquer framework, manualmente:
+ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor();
 
-// Limitar concorrência máxima (sem limitar com pool size):
-Semaphore concurrencyLimit = new Semaphore(500);
-executor.submit(() -> {
-    concurrencyLimit.acquire();
+// Nomear as threads — thread dump sem nome é thread dump inútil:
+ThreadFactory factory = Thread.ofVirtual().name("checkout-", 0).factory();
+ExecutorService named = Executors.newThreadPerTaskExecutor(factory);
+```
+
+E o padrão que **substitui** o tamanho de pool como mecanismo de controle:
+
+```java
+// Com virtual threads, o pool deixa de limitar concorrência.
+// O limite passa a ser explícito, e no lugar certo: junto do recurso escasso.
+private final Semaphore dbLimit = new Semaphore(50);
+
+Object handle(Request req) throws InterruptedException {
+    dbLimit.acquire();
     try {
-        handleRequest(req);
+        return query(req);
     } finally {
-        concurrencyLimit.release();
+        dbLimit.release();
     }
-});
-
-// Thread factory com nome para debugging:
-ThreadFactory factory = Thread.ofVirtual()
-    .name("request-handler-", 0)  // nomes: request-handler-0, request-handler-1, ...
-    .factory();
-ExecutorService executor = Executors.newThreadPerTaskExecutor(factory);
+}
 ```
 
-### Sizing de pool para migração de VTs
-
-Ao migrar de thread pool para Virtual Threads, o bottleneck muda:
-
-```
-ANTES (threads de plataforma):
-  Bottleneck: número de threads → limita concorrência
-  Fix: aumentar pool
-
-DEPOIS (Virtual Threads):
-  Bottleneck: recurso downstream (DB connections, semáforos)
-  Fix: dimensionar HikariCP, semáforos, rate limiters
-
-Regra: pool de conexões do banco deve ser aumentado
-       proporcionalmente ao aumento de concorrência.
-       HikariCP default: maximumPoolSize=10 (geralmente insuficiente com VTs)
-```
+> **Insight:** essa é a mudança conceitual mais importante da migração. Com threads de plataforma, o tamanho do pool acumulava **duas** funções: limitar o uso de memória **e** limitar a concorrência sobre os recursos a jusante. Virtual threads eliminam a primeira preocupação — e, com ela, o mecanismo que acidentalmente cuidava da segunda. Se você remove o pool e não coloca nada no lugar, o resultado previsível é dez mil requisições simultâneas disputando dez conexões de banco. O limite não desapareceu; ele precisa ser declarado explicitamente, e agora fica onde deveria estar desde o começo: ao lado do recurso que ele protege.
 
 ---
 
 ## 7. Hands-on / Laboratório
 
-### Setup
+### Objetivo
 
-```bash
-# Requisitos: JDK 21+
-java -version
+Medir três coisas: o teto imposto por um pool de plataforma sob carga de I/O, o efeito das virtual threads sobre esse teto, e o que o JEP 491 mudou — comparando o **mesmo código** em JDK 21 e JDK 25.
 
-cd lab-1.5.2
-mvn clean package -q
+### Ambiente
+
+```
+JDK:      OpenJDK 25 (Temurin 25) — e, para a Parte 3, também o 21
+Build:    Maven 3.9+
+CPU:      mínimo 4 núcleos físicos
+RAM:      mínimo 2 GB disponíveis
+Tempo:    ~6 min de execução + 60 min de análise
 ```
 
-### Cenário 1: I/O-bound — platform threads vs Virtual Threads
+Reaproveite o projeto do laboratório 1.1.1 — `pom.xml` e `Dockerfile` já estão configurados. Para a Parte 3, um segundo Dockerfile:
+
+**Listing 1.5.2-1 — `Dockerfile.jdk21`**
+
+```dockerfile
+FROM eclipse-temurin:21-jdk
+RUN apt-get update && apt-get install -y --no-install-recommends maven \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /lab
+COPY pom.xml .
+COPY src ./src
+# release=21 para compilar o mesmo fonte no JDK antigo
+RUN mvn -q -B -Dmaven.compiler.release=21 clean package
+```
+
+### Parte 1 — O teto do pool de plataforma
+
+**Listing 1.5.2-2 — `src/main/java/lab/PoolCeiling.java`**
 
 ```java
-// ❌ PROBLEMÁTICO: pool fixo de plataforma satura sob carga I/O
-public class PlatformPoolDemo {
+package lab;
+
+import java.util.concurrent.*;
+
+public class PoolCeiling {
+
+    static final int TASKS = 1_000;
+    static final int IO_MS = 50;
+
     public static void main(String[] args) throws Exception {
-        int CONCURRENT_TASKS = 1000;
-        int IO_MS = 50; // simula DB query
+        int poolSize = args.length > 0 ? Integer.parseInt(args[0]) : 50;
 
         ExecutorService pool = new ThreadPoolExecutor(
-            50, 50, 60, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(CONCURRENT_TASKS)
-        );
+                poolSize, poolSize, 60, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(TASKS),
+                new ThreadPoolExecutor.CallerRunsPolicy());
 
-        long start = System.currentTimeMillis();
-        CountDownLatch latch = new CountDownLatch(CONCURRENT_TASKS);
-
-        for (int i = 0; i < CONCURRENT_TASKS; i++) {
-            pool.submit(() -> {
-                try {
-                    Thread.sleep(IO_MS); // simula I/O — thread bloqueada mas ocupada
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                } finally {
-                    latch.countDown();
-                }
+        long t0 = System.nanoTime();
+        CountDownLatch latch = new CountDownLatch(TASKS);
+        for (int i = 0; i < TASKS; i++) {
+            pool.execute(() -> {
+                try { Thread.sleep(IO_MS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                finally { latch.countDown(); }
             });
         }
-
         latch.await();
-        long elapsed = System.currentTimeMillis() - start;
-        System.out.printf("[Platform 50 threads] %d tasks em %dms (esperado com VT: ~%dms)%n",
-            CONCURRENT_TASKS, elapsed, IO_MS + 50);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
         pool.shutdown();
+
+        long piso = (long) Math.ceil((double) TASKS / poolSize) * IO_MS;
+        System.out.printf("plataforma, pool=%d → %,d ms  (piso analítico: %,d ms)%n",
+                          poolSize, ms, piso);
     }
 }
-// Resultado esperado: ~1000ms (1000 tasks / 50 threads × 50ms cada)
-// Threads bloqueadas desperdiçam capacidade de processamento
 ```
 
-```java
-// ✅ CORRETO: Virtual Threads — cada task tem sua própria VT
-public class VirtualThreadDemo {
-    public static void main(String[] args) throws Exception {
-        int CONCURRENT_TASKS = 1000;
-        int IO_MS = 50;
+**Listing 1.5.2-3 — `src/main/java/lab/VirtualCeiling.java`**
 
-        long start = System.currentTimeMillis();
-        CountDownLatch latch = new CountDownLatch(CONCURRENT_TASKS);
+```java
+package lab;
+
+import java.util.concurrent.*;
+
+public class VirtualCeiling {
+
+    public static void main(String[] args) throws Exception {
+        int tasks = PoolCeiling.TASKS;
+        long t0 = System.nanoTime();
 
         try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
-            for (int i = 0; i < CONCURRENT_TASKS; i++) {
+            for (int i = 0; i < tasks; i++) {
                 exec.submit(() -> {
-                    try {
-                        Thread.sleep(IO_MS); // VT cede carrier — não bloqueia nada
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    } finally {
-                        latch.countDown();
-                    }
+                    Thread.sleep(PoolCeiling.IO_MS);
+                    return null;
                 });
             }
-        }
+        }   // close() aguarda o término de todas as tasks
 
-        latch.await();
-        long elapsed = System.currentTimeMillis() - start;
-        System.out.printf("[Virtual Threads] %d tasks em %dms%n",
-            CONCURRENT_TASKS, elapsed);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        System.out.printf("virtual threads, %,d tasks → %,d ms  (piso analítico: %d ms)%n",
+                          tasks, ms, PoolCeiling.IO_MS);
     }
 }
-// Resultado esperado: ~55ms (todas as 1000 tasks executam "em paralelo")
 ```
 
-### Cenário 2: Pinning por synchronized
+```bash
+mvn -q clean package
+java -cp target/benchmarks.jar lab.PoolCeiling 50
+java -cp target/benchmarks.jar lab.PoolCeiling 200
+java -cp target/benchmarks.jar lab.VirtualCeiling
+```
+
+> **Medido:** os números são os que **você** vai obter. O piso analítico está impresso ao lado justamente para você conferir a forma, e não decorar valores: com 1.000 tasks de 50 ms e um pool de 50, nenhuma implementação pode terminar antes de `⌈1000/50⌉ × 50 = 1.000 ms`; com 200 threads, antes de 250 ms; com virtual threads, o piso é o próprio I/O — ~50 ms mais o custo de criar e agendar mil VTs. Se a sua medição ficar **abaixo** do piso, o experimento está errado (tasks não executaram, medição no lugar errado); se ficar muito acima, procure o motivo antes de tirar conclusões.
+
+### Parte 2 — Onde o teto reaparece
+
+Repita a Parte 1 com o `VirtualCeiling` modificado para adquirir um `Semaphore` de 10 permissões antes do `sleep`. O tempo total volta a `⌈1000/10⌉ × 50 = 5.000 ms`. É o experimento que demonstra a lição central da migração: as virtual threads removeram o teto de threads e revelaram o teto seguinte, que sempre esteve lá.
+
+### Parte 3 — O que o JEP 491 mudou
+
+**Listing 1.5.2-4 — `src/main/java/lab/PinningDemo.java`**
 
 ```java
-// ❌ PROBLEMÁTICO: synchronized + I/O = pinning de carrier
+package lab;
+
+import java.util.concurrent.*;
+
 public class PinningDemo {
-    static class LegacyService {
-        public synchronized String fetchData() throws InterruptedException {
-            Thread.sleep(10); // I/O dentro de synchronized = pinning no JDK 21-23
-            return "data";
-        }
-    }
 
-    // ✅ CORRETO: ReentrantLock permite unmount durante bloqueio
-    static class ModernService {
-        private final ReentrantLock lock = new ReentrantLock();
+    static final int TASKS = 64;
+    static final int IO_MS = 50;
 
-        public String fetchData() throws InterruptedException {
-            lock.lock();
-            try {
-                Thread.sleep(10); // VT cede carrier livremente
-                return "data";
-            } finally {
-                lock.unlock();
-            }
+    /** Um recurso POR TASK: não há exclusão mútua lógica entre elas.
+     *  Qualquer serialização observada vem do runtime, não do lock. */
+    static class Resource {
+        synchronized String fetch() throws InterruptedException {
+            Thread.sleep(IO_MS);        // "I/O" dentro de synchronized
+            return "ok";
         }
     }
 
     public static void main(String[] args) throws Exception {
-        int TASKS = 200;
+        Resource[] recursos = new Resource[TASKS];
+        for (int i = 0; i < TASKS; i++) recursos[i] = new Resource();
 
-        // Legacy (pinning):
-        LegacyService legacy = new LegacyService();
-        long t1 = System.currentTimeMillis();
-        try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
-            var futures = IntStream.range(0, TASKS)
-                .mapToObj(i -> exec.submit(() -> legacy.fetchData()))
-                .toList();
-            for (var f : futures) f.get();
+        long t0 = System.nanoTime();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (Resource r : recursos) exec.submit(r::fetch);
         }
-        System.out.printf("[LegacyService - synchronized] %dms%n",
-            System.currentTimeMillis() - t1);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
 
-        // Modern (sem pinning):
-        ModernService modern = new ModernService();
-        long t2 = System.currentTimeMillis();
-        try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
-            var futures = IntStream.range(0, TASKS)
-                .mapToObj(i -> exec.submit(() -> modern.fetchData()))
-                .toList();
-            for (var f : futures) f.get();
-        }
-        System.out.printf("[ModernService - ReentrantLock] %dms%n",
-            System.currentTimeMillis() - t2);
+        System.out.printf("java %s | %d tasks × %d ms em locks distintos → %,d ms%n",
+                          Runtime.version().feature(), TASKS, IO_MS, ms);
     }
 }
 ```
 
-### Análise comparativa
-
-```
-CENÁRIO 1 — 1000 tasks com I/O de 50ms:
-┌──────────────────────────────────────────────────────┐
-│ Modelo                    │ Tempo total │ Observação  │
-├───────────────────────────┼─────────────┼─────────────┤
-│ Platform (50 threads)     │ ~1000ms     │ Fila satura │
-│ Platform (1000 threads)   │ ~55ms       │ OOM em prod │
-│ Virtual Threads           │ ~55ms       │ Ideal        │
-└──────────────────────────────────────────────────────┘
-
-CENÁRIO 2 — 200 tasks com I/O de 10ms dentro de lock:
-┌──────────────────────────────────────────────────────┐
-│ Implementação             │ Tempo total │ Observação  │
-├───────────────────────────┼─────────────┼─────────────┤
-│ synchronized (JDK 21)     │ ~400ms      │ Pinning     │
-│ ReentrantLock             │ ~15ms       │ Sem pinning │
-│ synchronized (JDK 24+)    │ ~15ms       │ JEP 491 fix │
-└──────────────────────────────────────────────────────┘
-```
-
-### Executar
-
 ```bash
-java -cp target/lab.jar lab.PlatformPoolDemo
-java -cp target/lab.jar lab.VirtualThreadDemo
+# Carriers limitadas a 2, e compensação limitada a 2:
+# assim o efeito do pinning fica determinístico e mensurável.
+FLAGS="-Djdk.virtualThreadScheduler.parallelism=2 \
+       -Djdk.virtualThreadScheduler.maxPoolSize=2"
 
-# Com log de pinning:
-java -Djdk.tracePinnedThreads=full \
-     -cp target/lab.jar lab.PinningDemo
+docker build -t lab-1.5.2-jdk25 .
+docker build -t lab-1.5.2-jdk21 -f Dockerfile.jdk21 .
+
+docker run --rm --cpus=4 lab-1.5.2-jdk21 sh -c \
+  "java $FLAGS -cp target/benchmarks.jar lab.PinningDemo"
+docker run --rm --cpus=4 lab-1.5.2-jdk25 sh -c \
+  "java $FLAGS -cp target/benchmarks.jar lab.PinningDemo"
 ```
+
+> **Medido:** o piso analítico de cada caso, que é o que torna este laboratório uma prova e não uma ilustração. Como cada task tem seu **próprio** monitor, não existe serialização lógica — as 64 tasks poderiam terminar em ~50 ms. **No JDK 21**, `Thread.sleep` dentro de `synchronized` prende a carrier; com no máximo 2 carriers, o piso é `⌈64/2⌉ × 50 = 1.600 ms`. **No JDK 25**, o JEP 491 permite o unmount e o piso volta a ser ~50 ms, mesmo com 2 carriers. A razão esperada entre as duas execuções é da ordem de **uma a duas ordens de grandeza**, com o *mesmo* código-fonte e sem trocar `synchronized` por `ReentrantLock`.
+>
+> Note o detalhe de projeto: se todas as tasks compartilhassem **um** `Resource`, as duas versões do JDK levariam `64 × 50 = 3.200 ms`, porque o lock serializaria tudo — e o experimento não mediria pinning coisa nenhuma. Um lab comparativo só prova algo se o resultado prometido respeitar o limite inferior das duas variantes.
 
 ### Critério de sucesso
 
-- `VirtualThreadDemo` completa em < 100ms (todos os 50ms de I/O sobrepõem).
-- `PlatformPoolDemo` completa em ~1000ms (pool de 50 threads é o bottleneck).
-- `PinningDemo` com `LegacyService` emite warnings `VirtualThreadPinned` no stderr e demora ≥ 3× mais que `ModernService`.
+- [ ] `PoolCeiling 50` fica próximo de 1.000 ms e `PoolCeiling 200` de 250 ms — ambos acima do respectivo piso analítico.
+- [ ] `VirtualCeiling` termina em menos de 500 ms para 1.000 tasks.
+- [ ] Com o semáforo de 10, o tempo das virtual threads volta para a ordem de 5.000 ms, e você sabe explicar por quê sem consultar o texto.
+- [ ] `PinningDemo` no JDK 21 fica ao redor de 1.600 ms e no JDK 25 abaixo de 200 ms.
+- [ ] Um JFR do `PinningDemo` no JDK 21, com `jdk.VirtualThreadPinned#threshold=1ms`, mostra os eventos; no JDK 25, não mostra.
 
 ---
 
 ## 8. Casos Reais
 
-### Caso 1 — "400 → 100.000 req/s com uma linha de código"
+> **Casos compostos para fins didáticos, baseados em padrões recorrentes.** Os números são ilustrativos da forma do problema, não medições colhidas.
 
-**Sistema:** API de pagamentos. Java 17 → 21. Tomcat. Spring Boot 2.7 → 3.2.
+### Caso 1 — A migração que mudou o gargalo de lugar
 
-**Antes:**
-- 200 threads de plataforma × ~1 MB = 200 MB só em stacks.
-- Pico de carga: fila do Tomcat saturava em ~150 requisições concorrentes.
-- Latência p99: 3.200 ms — filas dentro de filas.
-- Erros 503 frequentes durante picos de PIX (cenário de alto volume súbito).
+**Sintoma.** Uma API de pagamentos em JDK 17 saturava em pico: fila do Tomcat cheia, `503` para o cliente, p99 na casa dos segundos e CPU do pod em torno de metade da quota. A equipe migrou para JDK 21 e ligou `spring.threads.virtual.enabled=true` — uma linha de configuração.
 
-**Mudança aplicada:**
-```properties
-# application.properties — única mudança:
-spring.threads.virtual.enabled=true
-```
+**O que aconteceu.** A taxa de `503` caiu de imediato: o servidor passou a aceitar todas as conexões, porque deixou de existir um pool de 200 threads como porta de entrada. Mas a p99 melhorou pouco, e a variância piorou.
 
-**Depois:**
-- Stacks de VTs: ~5–10 KB por continuation ativa (GC-managed).
-- 100.000 requisições concorrentes sem degradação.
-- Latência p99: 87 ms (redução de 97%).
-- Zero erros 503 nos primeiros 30 dias.
+**Diagnóstico.** O thread dump por `jcmd ... -format=json` mostrou milhares de virtual threads em `TIMED_WAITING`, praticamente todas no mesmo frame: `HikariPool.getConnection`. O JFR confirmou pelo `jdk.ThreadPark` — e, importante, **não** havia eventos `jdk.VirtualThreadPinned`, o que descartou a explicação mais popular antes que alguém gastasse tempo com ela.
 
-**Armadilha encontrada:** HikariCP estava com `maximumPoolSize=10` (default). Com VTs, todas as requisições competiam pelos mesmos 10 slots de conexão — banco virou o novo gargalo. Após aumentar para 50 (capacidade do banco), p99 caiu para 31 ms.
+**Causa raiz.** O `maximumPoolSize` do HikariCP continuava em 10, o default. Antes, o pool de 200 threads do Tomcat limitava a concorrência a montante e a fila se formava lá, visível nas métricas do servidor. Depois, dez mil requisições simultâneas passaram a disputar dez conexões, e a fila se mudou para dentro do driver — onde nenhum dashboard olhava.
 
-**Lição:** migrar para VTs expõe o bottleneck real. Sempre auditar pool de conexões após migração.
+**Correção.** Dimensionar o pool de conexões pela Lei de Little (`λ × W_query`) até o limite que o banco suporta, e — o ponto que a equipe quase pulou — colocar um `Semaphore` explícito a montante para que o excedente falhe rápido em vez de esperar indefinidamente por conexão.
 
----
+**Lição metodológica.** Migrar para virtual threads **não remove gargalos: remove o gargalo que estava escondendo os outros**. E o gargalo antigo tinha uma vantagem que ninguém valorizava enquanto existia — ele era observável. Antes de migrar, mapeie todos os limites a jusante; depois de migrar, garanta que cada um deles tenha métrica própria.
 
-### Caso 2 — "Virtual Threads sem melhoria: pinning silencioso"
+### Caso 2 — Pinning residual em um driver com JNI
 
-**Sistema:** serviço de recomendação. Java 21. Driver JDBC proprietário da empresa (legado, 2015).
+**Sintoma.** Um serviço em JDK 25 usava virtual threads e apresentava throughput muito abaixo do esperado, com CPU das carriers alta e a maior parte do tempo de parede em espera.
 
-**Sintoma:** após migração para `newVirtualThreadPerTaskExecutor`, latência p99 não melhorou. CPU de carriers estava alta mesmo com requisições supostamente em I/O.
+**Primeira hipótese, errada.** "É pinning por `synchronized`" — a explicação que circula desde 2022. A equipe chegou a abrir um PR trocando `synchronized` por `ReentrantLock` na camada de acesso a dados.
 
-**Diagnóstico:**
-```bash
-java -Djdk.tracePinnedThreads=full -jar app.jar 2>&1 | grep "pinned" | head -5
-# Thread[#23,ForkJoinPool-1-worker-1,5,CarrierThreads]
-#   com.acme.jdbc.SocketConnection.read(SocketConnection.java:134) <-- synchronized
-#   com.acme.jdbc.ResultSet.next(ResultSet.java:89)
-```
+**O que a evidência mostrou.** O JFR com `jdk.VirtualThreadPinned#threshold=1ms` mostrou eventos de pinning, mas o stack trace não apontava para nenhum bloco `synchronized` da aplicação: apontava para um método nativo de uma biblioteca de criptografia que o driver invocava por JNI durante o handshake da conexão.
 
-Cada `ResultSet.next()` chamava código `synchronized` que fazia leitura de socket — causando pinning em todas as queries.
+**Causa raiz.** Pinning por **frame nativo**, uma das duas causas residuais que o JEP 491 não elimina. Com um frame nativo na pilha, a continuation não pode ser capturada e a VT bloqueia sem desmontar. A troca de `synchronized` por `ReentrantLock`, se tivesse sido feita, não mudaria nada — e teria consumido uma semana e produzido a conclusão errada de que "virtual threads não funcionam aqui".
 
-**Solução:** substituir driver JDBC proprietário por PostgreSQL JDBC 42.7+ (reworked para `ReentrantLock` em 2023). Resultado: p99 caiu de 2.100 ms para 110 ms após substituição do driver.
+**Correção.** Isolar as chamadas que passam pelo caminho nativo em um pool de threads de plataforma pequeno e dedicado, mantendo o restante do fluxo em virtual threads.
 
-**Lição:** antes de migrar para VTs, auditar todos os drivers e bibliotecas de I/O com `-Djdk.tracePinnedThreads=full` em ambiente de teste de carga.
+**Lição metodológica.** No baseline, `jdk.VirtualThreadPinned` sem o threshold ajustado é cego para o caso mais comum, e **o stack trace do evento é a evidência — não a hipótese**. A correção prescrita pela internet de 2022 resolvia um problema que o JDK 24 já tinha resolvido, e teria mascarado o problema real.
 
 ---
 
 ## 9. Anti-patterns
 
-### Anti-pattern 1 — ThreadLocal com objetos pesados em Virtual Threads
+### 1. Repetir a orientação de pinning pré-JDK 24
 
 ```java
-// ❌ Pool de conexões via ThreadLocal — devastador com VTs:
-private static final ThreadLocal<Connection> connLocal =
-    ThreadLocal.withInitial(() -> createConnection());
-
-// Com 1 milhão de VTs: 1 milhão de Connection objects alocados
-// DB provavelmente suporta 100–500 conexões máximas → maioria falha na criação
-
-// ✅ Correto: semáforo para limitar conexões, pool explícito:
-private static final Semaphore dbSemaphore = new Semaphore(poolSize);
-// Ou: usar HikariCP normalmente — pools de conexão são compatíveis com VTs
+// Conselho obsoleto no baseline:
+//   "troque synchronized por ReentrantLock para virtual threads não fazerem pinning"
+//   "use -Djdk.tracePinnedThreads=full para detectar"
 ```
 
----
+No JDK 24+ (JEP 491) `synchronized` não faz pinning, e `jdk.tracePinnedThreads` foi removida — ela é aceita na linha de comando e não faz nada, o que é pior do que falhar. Escolha entre `synchronized` e `java.util.concurrent.locks` pela **semântica** que você precisa: `tryLock`, timeout, fairness, múltiplas condições, lock não-reentrante. Para detectar pinning, evento JFR `jdk.VirtualThreadPinned` com threshold ajustado.
 
-### Anti-pattern 2 — synchronized + I/O em código compartilhado com VTs (JDK 21-23)
+### 2. Fila ilimitada em thread pool
 
 ```java
-// ❌ Causa pinning — carrier bloqueada durante I/O:
-public class FileCache {
-    private final Map<String, byte[]> cache = new HashMap<>();
+// Errado: LinkedBlockingQueue sem limite. Sob λ > capacidade, a fila
+// cresce até o OutOfMemoryError — e maximumPoolSize nunca é atingido.
+ExecutorService ruim = Executors.newFixedThreadPool(10);
 
-    public synchronized byte[] load(String path) throws IOException {
-        return cache.computeIfAbsent(path, p -> Files.readAllBytes(Path.of(p)));
-        // Files.readAllBytes faz I/O de disco DENTRO de synchronized = pinning
-    }
-}
-
-// ✅ Correto: separar lock do I/O:
-public class FileCache {
-    private final Map<String, byte[]> cache = new ConcurrentHashMap<>();
-    private final ReentrantLock lock = new ReentrantLock();
-
-    public byte[] load(String path) throws IOException {
-        byte[] cached = cache.get(path);
-        if (cached != null) return cached;
-
-        // I/O FORA do lock:
-        byte[] data = Files.readAllBytes(Path.of(path));
-
-        // Lock apenas para atualização do mapa (sem I/O):
-        lock.lock();
-        try {
-            return cache.computeIfAbsent(path, p -> data);
-        } finally {
-            lock.unlock();
-        }
-    }
-}
+// Certo: teto explícito e política de rejeição declarada.
+ThreadPoolExecutor bom = new ThreadPoolExecutor(
+    10, 10, 60, TimeUnit.SECONDS,
+    new ArrayBlockingQueue<>(1_000),
+    new ThreadPoolExecutor.CallerRunsPolicy());   // backpressure para o produtor
 ```
 
----
+Uma fila ilimitada não é ausência de limite — é a troca de um erro rápido e diagnosticável por um `OutOfMemoryError` tardio, com todas as tasks pendentes perdidas junto.
 
-### Anti-pattern 3 — Fila unbounded em ThreadPoolExecutor
+### 3. `ThreadLocal` com objeto caro sob virtual threads
 
 ```java
-// ❌ OOM silencioso: Executors.newFixedThreadPool usa LinkedBlockingQueue sem limite
-ExecutorService bad = Executors.newFixedThreadPool(10);
-// Produtor muito rápido + consumers lentos = fila cresce até OOM
-
-// ✅ Correto: fila limitada com política de backpressure explícita:
-ThreadPoolExecutor good = new ThreadPoolExecutor(
-    10, 10,
-    60, TimeUnit.SECONDS,
-    new ArrayBlockingQueue<>(1000),            // teto explícito
-    new ThreadPoolExecutor.CallerRunsPolicy()  // produtor executa se fila cheia
-);
+// Errado quando threads deixam de ser dezenas e passam a ser milhões:
+private static final ThreadLocal<Connection> CONN =
+        ThreadLocal.withInitial(DriverManager::getConnection);
 ```
 
----
-
-### Anti-pattern 4 — Virtual Threads para CPU-bound
+`ThreadLocal` **funciona** com virtual threads — o próprio JDK o usa. O que deixa de funcionar é o **padrão de cachear um recurso caro ou escasso por thread**, que só fazia sentido enquanto o número de threads era limitado pelo pool.
 
 ```java
-// ❌ VTs para processamento pesado de CPU:
+// Certo para recurso escasso: pool explícito, escopo de uso
+try (Connection c = dataSource.getConnection()) { ... }
+
+// Certo para contexto imutável de requisição: ScopedValue (JEP 506, final no 25)
+private static final ScopedValue<User> CURRENT = ScopedValue.newInstance();
+ScopedValue.where(CURRENT, user).run(() -> processar());
+```
+
+Note que `ScopedValue` substitui o uso de `ThreadLocal` como **contexto**; ele não substitui o uso como **cache**. Para cache, a resposta é um pool.
+
+### 4. Virtual threads para trabalho de CPU
+
+```java
+// Errado: não há ponto de unmount, então não há o que ganhar
 try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
-    for (int i = 0; i < 1_000_000; i++) {
-        exec.submit(() -> heavyCPUComputation()); // nunca cede carrier — mesmo que thread de plataforma
-    }
+    for (int i = 0; i < 1_000_000; i++) exec.submit(() -> calculoPesado());
 }
-// Resultado: 1M VTs todas em execução contínua, N carriers (N = cores)
-// Overhead de mount/unmount sem benefício — idêntico ao pool fixo de N threads
 
-// ✅ Correto para CPU-bound:
-ForkJoinPool.commonPool().submit(() -> heavyCPUComputation());
-// Ou:
-ExecutorService cpuPool = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
+// Certo: o teto é o número de núcleos, e isso não muda
+ExecutorService cpu = Executors.newFixedThreadPool(
+        Runtime.getRuntime().availableProcessors());
 ```
 
----
+O resultado da versão errada é idêntico ao de um pool fixo do tamanho do número de carriers, mais o custo de criar um milhão de VTs e agendá-las.
 
-### Anti-pattern 5 — Criar thread para cada tarefa sem pool
+### 5. Criar thread por task sem pool
 
 ```java
-// ❌ Threads de plataforma criadas por tarefa — custo de 50-100µs cada:
-for (Request req : requests) {
-    new Thread(() -> handle(req)).start(); // pthread_create por tarefa
-}
+// Errado com threads de plataforma: pthread_create por task
+for (Request req : requests) new Thread(() -> handle(req)).start();
 
-// ✅ Correto: reusar threads via pool (plataforma) ou criar VTs (muito mais barato):
-// Opção A: pool de plataforma
+// Certo, opção A: reusar threads de plataforma
 ExecutorService pool = Executors.newFixedThreadPool(50);
-for (Request req : requests) pool.submit(() -> handle(req));
 
-// Opção B: Virtual Thread por tarefa (custo de criação ~0.5µs)
+// Certo, opção B: thread por task é o modelo pretendido das VTs
 try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
     for (Request req : requests) exec.submit(() -> handle(req));
 }
 ```
 
----
+Com virtual threads, "uma thread por task" deixa de ser anti-pattern e vira o modelo recomendado — a inversão é intencional e é o ponto do JEP 444.
 
-### Anti-pattern 6 — Não configurar nome de threads para debugging
+### 6. Deixar as threads sem nome
 
 ```java
-// ❌ Threads sem nome — thread dump inútil:
-ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor();
-// Threads aparecem como: "virtual-1", "virtual-2", ...
+// Uma virtual thread sem nome tem getName() VAZIO.
+// No thread dump ela aparece como: VirtualThread[#38]/runnable
+ExecutorService anon = Executors.newVirtualThreadPerTaskExecutor();
 
-// ✅ Correto: factory com nome contextual:
-ThreadFactory factory = Thread.ofVirtual()
-    .name("checkout-handler-", 0)
-    .factory();
-ExecutorService exec = Executors.newThreadPerTaskExecutor(factory);
-// Thread dump: "checkout-handler-0", "checkout-handler-1", ...
-// Imediatamente identificável de qual serviço vem a thread
+// Com nome, o dump identifica o subsistema de imediato:
+ThreadFactory f = Thread.ofVirtual().name("checkout-", 0).factory();
+ExecutorService nomeado = Executors.newThreadPerTaskExecutor(f);
+// → checkout-0, checkout-1, ...
 ```
+
+Em um dump com dezenas de milhares de VTs, o nome é a diferença entre localizar o subsistema travado em segundos e agrupar stack traces à mão.
 
 ---
 
@@ -864,140 +770,118 @@ ExecutorService exec = Executors.newThreadPerTaskExecutor(factory);
 
 ### Antes de ir para produção
 
-- [ ] Calculado N_threads com fórmula de Goetz ou Lei de Little para o workload real?
-- [ ] Thread pool tem fila limitada (`ArrayBlockingQueue`) com política de rejeição explícita?
-- [ ] Monitoramento de `pool.getQueue().size()` e `pool.getActiveCount()` configurado com alertas?
-- [ ] Se usando Virtual Threads: testou com `-Djdk.tracePinnedThreads=full` sob carga real?
-- [ ] Todos os drivers JDBC/AMQP/HTTP auditados para compatibilidade com VTs (sem pinning)?
-- [ ] `ThreadLocal` com objetos pesados removidos ou substituídos por `ScopedValue`?
-- [ ] Pool de conexões do banco (HikariCP) redimensionado para suportar concorrência de VTs?
-- [ ] Threads de plataforma têm `-Xss` dimensionado adequadamente (não aumentar sem necessidade)?
-- [ ] Thread factory com nomes descritivos configurada para facilitar debugging?
-- [ ] Testes de carga validaram headroom de ≥ 30% na utilização do pool?
+- [ ] O tamanho do pool veio de Little (`L = λ × W`) ou de Goetz, com o número real de `λ` e `W` medido — e não de um valor herdado?
+- [ ] O menor teto do caminho foi identificado (threads, conexões, quota do serviço a jusante) e é **ele** que está dimensionado?
+- [ ] A fila é limitada, com política de rejeição escolhida conscientemente?
+- [ ] `queueSize` e `activeCount` estão instrumentados com alerta — sabendo que a fila cresce antes de a latência subir?
+- [ ] A utilização projetada em pico fica abaixo de 0,8 (Tabela 1.5.2-4)?
+- [ ] Se usa virtual threads: existe limite explícito de concorrência (semáforo, pool de conexões) junto de cada recurso escasso?
+- [ ] Se usa virtual threads: o pool de conexões foi redimensionado, e tem métrica própria?
+- [ ] `ThreadLocal` com objetos caros foi revisado — cache virou pool, contexto virou `ScopedValue`?
+- [ ] Bibliotecas com JNI/FFM bloqueante no caminho quente foram identificadas e isoladas em pool de plataforma?
+- [ ] As thread factories têm nome descritivo?
+- [ ] Os runbooks usam `jcmd Thread.dump_to_file`, e não `jstack`?
 
-### Durante incidente de threading
+### Durante o incidente
 
-- [ ] Thread dump coletado com `jcmd <pid> Thread.dump_to_file`?
-- [ ] Distribuição de estados analisada (RUNNING vs WAITING vs BLOCKED)?
-- [ ] JFR recording coletado com eventos de monitor (60s mínimo)?
-- [ ] async-profiler wall-clock executado para identificar onde threads passam o tempo?
-- [ ] Métricas de pool (`activeCount`, `queueSize`) comparadas com baseline?
-- [ ] Verificado se pool downstream (banco, API externa) é o bottleneck real?
-- [ ] Para VTs: verificado `jdk.VirtualThreadPinned` no JFR?
+- [ ] Thread dump coletado com `jcmd <pid> Thread.dump_to_file -format=json`?
+- [ ] Distribuição de estados obtida, e o top-frame das bloqueadas agrupado?
+- [ ] JFR coletado — com `jdk.VirtualThreadPinned#threshold` reduzido, se a suspeita for pinning?
+- [ ] Confirmado que o pinning, se houver, é por frame nativo ou `<clinit>` — e não presumido como `synchronized`?
+- [ ] async-profiler em modo **wall** (não CPU) executado?
+- [ ] Verificado se o gargalo real é o recurso a jusante, antes de mexer no pool?
+- [ ] Utilização e tamanho de fila comparados com o baseline, e não só a latência?
 
 ---
 
-## 11. Deep Dive — Nível Expert
+## 11. Deep Dive
 
-### ForkJoinPool como scheduler de Virtual Threads
+### Configurando o scheduler de virtual threads
 
-O scheduler de VTs não é o `ForkJoinPool.commonPool()` — é um pool dedicado, configurável via propriedades de sistema:
+O scheduler é um `ForkJoinPool` dedicado, distinto do `commonPool()`, ajustável por propriedades de sistema:
 
-```bash
-# Tamanho do pool de carriers (default: availableProcessors()):
--Djdk.virtualThreadScheduler.parallelism=16
+**Tabela 1.5.2-9 — Propriedades do scheduler**
 
-# Máximo de carriers extras criados sob alta carga (default: 256):
--Djdk.virtualThreadScheduler.maxPoolSize=512
+| Propriedade | Significado | Default |
+|---|---|---|
+| `jdk.virtualThreadScheduler.parallelism` | Número de carriers em operação normal | `availableProcessors()` |
+| `jdk.virtualThreadScheduler.maxPoolSize` | Teto de carriers, incluindo as criadas para **compensar** bloqueio não-desmontável | 256 |
+| `jdk.virtualThreadScheduler.minRunnable` | Mínimo de carriers não bloqueadas que o scheduler tenta manter | ~metade do parallelism |
 
-# Tamanho do pool de continuations (buffer interno):
--Djdk.virtualThreadScheduler.minRunnable=1
-```
+A que importa em diagnóstico é `maxPoolSize`: é o teto da compensação por pinning. Um serviço com pinning residual e muita concorrência pode acabar com centenas de carriers — threads de plataforma reais, com stacks reais — que é precisamente o custo que a migração pretendia eliminar. O laboratório da Seção 7 reduz esse teto a 2 para tornar o efeito determinístico.
 
-O scheduler usa **work-stealing**: cada carrier tem sua própria deque de VTs. Quando uma carrier fica ociosa, ela "rouba" VTs da deque de outra carrier — maximizando utilização de CPU sem sincronização centralizada.
+### Structured Concurrency — ainda preview no baseline
 
-### StructuredConcurrency: o futuro de concorrência estruturada
-
-JEP 453 (preview JDK 21, GA JDK 25+) introduz `StructuredTaskScope` para tornar concorrência tão estruturada quanto código sequencial:
+> **Específico de versão (JDK 25):** Structured Concurrency está na **quinta preview, JEP 505**. Não é final, e a API foi **redesenhada**: as subclasses `StructuredTaskScope.ShutdownOnFailure` e `ShutdownOnSuccess`, presentes nas previews anteriores e em praticamente todo o material publicado até 2024, **foram removidas**. O escopo agora é aberto por factory estática e a política é escolhida por um `Joiner`. Requer `--enable-preview`.
 
 ```java
-// Padrão: "falhar rápido" — cancela tudo se qualquer subtask falhar
-try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
-    Subtask<String> user    = scope.fork(() -> fetchUser(userId));
-    Subtask<Order>  order   = scope.fork(() -> fetchOrder(orderId));
-    Subtask<Stock>  stock   = scope.fork(() -> fetchStock(itemId));
+// JDK 25 — JEP 505. Falha rápido: cancela as demais se qualquer uma falhar.
+try (var scope = StructuredTaskScope.open(
+                     StructuredTaskScope.Joiner.<Object>allSuccessfulOrThrow())) {
 
-    scope.join();           // aguarda todas
-    scope.throwIfFailed();  // propaga exceção se alguma falhou
+    Subtask<User>  user  = scope.fork(() -> fetchUser(userId));
+    Subtask<Order> order = scope.fork(() -> fetchOrder(orderId));
+    Subtask<Stock> stock = scope.fork(() -> fetchStock(itemId));
 
-    // Todas completaram com sucesso:
-    return buildResponse(user.get(), order.get(), stock.get());
+    scope.join();     // propaga a exceção se alguma subtask falhou
+
+    return build(user.get(), order.get(), stock.get());
 }
-// Garantia estrutural: ao sair do try, todas as subtasks estão finalizadas
-// (sucesso, falha, ou canceladas) — sem threads escapando do escopo
+// Garantia estrutural: ao sair do bloco, nenhuma subtask sobreviveu ao escopo.
 
-// Alternativa: "primeiro que ganhar" — usa o resultado da subtask mais rápida
-try (var scope = new StructuredTaskScope.ShutdownOnSuccess<String>()) {
-    scope.fork(() -> fetchFromPrimaryDB());
-    scope.fork(() -> fetchFromReplicaDB());
-
-    scope.join();
-    return scope.result(); // retorna o primeiro que completou
+// Primeira que der certo vence; as outras são canceladas:
+try (var scope = StructuredTaskScope.open(
+                     StructuredTaskScope.Joiner.<String>anySuccessfulResultOrThrow())) {
+    scope.fork(() -> fetchFromPrimary());
+    scope.fork(() -> fetchFromReplica());
+    return scope.join();
 }
 ```
 
-**Por que importa:** elimina vazamentos de threads em código concorrente — problema endêmico com `CompletableFuture` e `ExecutorService` sem try-with-resources.
+> **Pós-baseline:** a **sexta preview** saiu no JDK 26 (JEP 525). Continue tratando a API como instável até que uma JEP a marque como final.
 
-### ScopedValue: ThreadLocal para o mundo de Virtual Threads
+O valor não é sintático. `ExecutorService` e `CompletableFuture` permitem que uma task sobreviva ao método que a criou — vazamento de thread, cancelamento que não propaga, exceção que se perde. O escopo estruturado torna o tempo de vida da concorrência igual ao tempo de vida do bloco, que é o mesmo contrato que `try`/`finally` dá para recursos.
+
+### `ScopedValue` — final no JDK 25
+
+> **Específico de versão (JDK 25):** `ScopedValue` foi **finalizado pelo JEP 506**, depois de previews nos JDKs 21 (JEP 429), 22 (464), 23 (481) e 24 (487). Não requer `--enable-preview` no baseline. A única mudança funcional da quarta preview para a versão final foi a remoção do suporte a `null` em `orElse`, que agora exige um valor não-nulo.
 
 ```java
-// ThreadLocal: mutable, herança acidental, vaza entre tasks reusadas
-private static final ThreadLocal<User> CURRENT_USER = new ThreadLocal<>();
-
-// ScopedValue (JDK 21 preview, JDK 23+ stable — JEP 481):
 private static final ScopedValue<User> CURRENT_USER = ScopedValue.newInstance();
 
-// Uso: binding léxico explícito — só existe dentro do bloco
 ScopedValue.where(CURRENT_USER, user).run(() -> {
-    processOrder();    // pode ler CURRENT_USER.get() aqui
-    sendNotification(); // e aqui
-    // fora deste bloco: CURRENT_USER.get() lança NoSuchElementException
+    processOrder();       // CURRENT_USER.get() disponível em toda a cadeia de chamadas
+    sendNotification();
 });
-
-// ScopedValue é imutável dentro do escopo (sem set() acidental)
-// Herança para subtasks é explícita e controlada por StructuredTaskScope
+// Fora do bloco, CURRENT_USER.get() lança NoSuchElementException
 ```
 
-### Custo de mount/unmount de Virtual Threads
+As diferenças que importam frente a `ThreadLocal`: o valor é **imutável** dentro do escopo (não existe `set()`), o tempo de vida é o do bloco (não há como esquecer de limpar), a herança por subtasks é explícita e controlada pelo `StructuredTaskScope`, e o custo de memória por thread é muito menor — o que deixa de ser detalhe quando há um milhão de threads.
 
-Cada mount/unmount envolve:
-1. Copiar frames da stack entre heap e stack da carrier (~microsegundos para stacks pequenas).
-2. Atualizar ponteiros internos da JVM.
-3. Rescheduling no ForkJoinPool.
+### O custo de mount/unmount
 
-Custo estimado: ~1–5 µs por mount/unmount. Para tarefas que duram < 10 µs (CPU-bound tight loops), esse overhead torna VTs ineficientes.
+Cada transição envolve copiar frames entre o heap e a stack da carrier, atualizar ponteiros internos e reagendar no `ForkJoinPool`. O custo cresce com a **profundidade da pilha** no momento da suspensão — uma VT bloqueando com 200 frames ativos copia mais do que uma com 10.
 
-**Regra de ouro:** VTs são benéficas quando o tempo de bloqueio >> tempo de mount/unmount. Para I/O de dezenas de milissegundos, o overhead é < 0.01% — invisível.
+A regra que decide o uso: virtual threads valem a pena quando o tempo bloqueado é muito maior que o custo de transição. Para I/O de rede ou banco, medido em milissegundos, a transição é ruído. Para uma operação que bloqueia por microssegundos em laço apertado, a transição pode dominar — e aí o pool de plataforma é a escolha certa. Meça com JMH em vez de estimar: o número depende de profundidade de pilha, de GC e de arquitetura.
 
-### Continuations e GC: impacto de stacks de VT
+### Stacks de virtual thread e o GC
 
-Stacks de VTs suspensas são objetos heap comuns — sujeitos a GC. Isso tem implicações:
+A stack de uma VT suspensa é um objeto no heap. Isso tem consequências nos dois sentidos:
 
-```
-Impacto positivo:
-  - Stacks não utilizadas são coletadas automaticamente
-  - Sem fragmentação de memória nativa (ao contrário de -Xss)
-  - GC compacta StackChunks junto com o heap
+- **A favor:** stacks são coletadas automaticamente quando a VT termina; não há fragmentação de memória nativa; o dimensionamento é elástico, e uma VT com pilha rasa custa pouco.
+- **Contra:** um milhão de VTs suspensas é um milhão de grafos de objetos vivos que o GC precisa percorrer. Com muitas VTs bloqueadas por longos períodos, a pressão sobre o young gen e o custo de marcação aumentam.
 
-Impacto negativo:
-  - Pausas de GC podem ocorrer durante mount (GC pode precisar mover StackChunks)
-  - Com G1GC e muitas VTs suspensas, Young GC pode ser mais frequente
-  - Monitorar GC logs após migração: procurar aumento em Young GC pause frequency
-```
+Ao migrar, compare os GC logs antes e depois (Módulo 1.3.2): procure aumento na frequência de young GC e no tempo de marcação. Não é motivo para não migrar; é motivo para não presumir que o perfil de GC ficou igual.
 
-### Integração com frameworks: compatibilidade em JDK 21
+### Compatibilidade de bibliotecas: o que ainda importa no baseline
 
-| Componente | Compatível com VTs? | Observação |
-|---|---|---|
-| Tomcat 10.1+ | Sim | `spring.threads.virtual.enabled=true` |
-| Jetty 12+ | Sim | `VirtualThreadPool` disponível |
-| Undertow (WildFly 30+) | Sim | Configuração manual necessária |
-| HikariCP 5.0+ | Sim | Pool de conexões funciona normalmente |
-| PostgreSQL JDBC 42.7+ | Sim | Sem pinning |
-| MySQL Connector/J 8.2+ | Sim | Reescrito para VTs |
-| R2DBC | Sim | Reativo — não precisa de VTs, mas compatível |
-| Spring WebFlux | Parcial | Reativo funciona; misturar com VTs é desnecessário |
-| Kafka Clients 3.6+ | Sim | Compatível |
+Tabelas de "esta biblioteca é compatível com virtual threads" publicadas entre 2022 e 2024 tratavam quase inteiramente de pinning por `synchronized`. **O JEP 491 tornou a maior parte desse conteúdo obsoleta**, e reproduzi-lo hoje faz o leitor auditar a coisa errada. No JDK 25, as três perguntas que sobrevivem são:
+
+1. A biblioteca faz **I/O bloqueante por JNI ou FFM** no caminho quente? Essa é a causa residual de pinning que permanece.
+2. Ela mantém **estado caro em `ThreadLocal`** assumindo um número limitado de threads?
+3. Ela tem **pool interno próprio** que continua sendo o teto real, independentemente do modelo de threading da aplicação?
+
+Nenhuma das três se responde por versão numa tabela: respondem-se com um JFR sob carga no seu ambiente.
 
 ---
 
@@ -1005,15 +889,9 @@ Impacto negativo:
 
 ### Básico
 
-**B1 — Cálculo de pool:**
-Um serviço tem 4 cores de CPU, deseja 80% de utilização, latência média de DB de 80ms, e tempo de CPU por requisição de 8ms. Calcule o tamanho do pool recomendado usando a fórmula de Goetz. Qual a utilização esperada do pool se a taxa de chegada for 100 req/s e cada requisição demorar 88ms?
+**B1.** Um serviço tem 4 núcleos, quer 80% de utilização de CPU, gasta 80 ms esperando o banco e 8 ms de CPU por requisição. (a) Calcule o pool pela fórmula de Goetz. (b) Com `λ = 100 req/s` e `W = 88 ms`, calcule quantas requisições estão em voo pela Lei de Little. (c) Os dois números divergem — qual você usaria para dimensionar, e o que a diferença entre eles informa?
 
-*Resposta esperada:* N = 4 × 0.8 × (1 + 80/8) = 4 × 0.8 × 11 = 35 threads. Com Lei de Little: L = 100 × 0.088 = 8.8 threads médias — pool de 35 tem muita folga. Revisar: talvez 15–20 seja suficiente com headroom.
-
----
-
-**B2 — Identificar problema de threading:**
-Qual o problema neste código e como corrigi-lo?
+**B2.** O que há de errado no código abaixo? Há dois problemas independentes.
 
 ```java
 ExecutorService executor = Executors.newFixedThreadPool(10);
@@ -1022,95 +900,132 @@ for (int i = 0; i < 1_000_000; i++) {
 }
 ```
 
-*Resposta esperada:* Dois problemas: (1) `LinkedBlockingQueue` sem limite — com 1M de itens e 10 threads lentas, a fila pode crescer até OOM. (2) `i` não é efetivamente final — erro de compilação ao capturar em lambda. Fix: `final int item = i;`, fila limitada com `CallerRunsPolicy`.
-
----
-
-**B3 — Virtual Threads vs platform threads:**
-Liste 3 cenários onde Virtual Threads trazem benefício e 2 onde não trazem. Justifique cada um.
-
----
+**B3.** Cite três situações em que virtual threads trazem ganho e duas em que não trazem, justificando cada uma pelo mecanismo de mount/unmount — não por analogia.
 
 ### Intermediário
 
-**I1 — Diagnóstico de thread dump:**
-Dado um thread dump com 200 threads em `WAITING (parking)` em `HikariPool.getConnection()`, qual é o problema e quais são os passos para diagnosticar e resolver?
+**I1.** Um thread dump mostra 200 threads em `WAITING (parking)` dentro de `HikariPool.getConnection`. Descreva o diagnóstico completo: o que já se sabe, quais três números você coletaria em seguida, e por que aumentar `maximumPoolSize` do HikariCP pode ser a correção errada.
 
-*Resposta esperada:* Pool de HikariCP esgotado — threads aguardam connection livre. Passos: (1) verificar `pool.getActiveCount()` vs `maximumPoolSize`; (2) se pool 100% ocupado, verificar por que connections não são liberadas (leak? timeout curto?); (3) checar `leakDetectionThreshold`; (4) aumentar `maximumPoolSize` ou reduzir tempo de connection (query lenta?).
-
----
-
-**I2 — Migração para Virtual Threads:**
-Você tem este código que roda bem com threads de plataforma mas ficou mais lento com Virtual Threads:
+**I2.** Este código funcionava bem com um pool de 200 threads de plataforma e ficou pior após migrar para virtual threads. Identifique os dois problemas e reescreva.
 
 ```java
 class SessionManager {
-    private static final ThreadLocal<Session> session =
+    private static final ThreadLocal<Session> SESSION =
         ThreadLocal.withInitial(() -> new Session(createDBConnection()));
 
     public void handle(Request req) {
-        session.get().execute(req.query());
+        SESSION.get().execute(req.query());
     }
 }
 ```
 
-Identifique os dois problemas e reescreva corretamente para Virtual Threads.
-
-*Resposta esperada:* (1) ThreadLocal cria 1 Session (com DB connection) por VT — com 10K VTs simultâneas, 10K connections. (2) Sessions não são fechadas (leak). Fix: remover ThreadLocal, passar connection como parâmetro ou usar HikariCP com `try-with-resources` por request.
-
----
+**I3.** Um `ThreadPoolExecutor(10, 100, 60s, new ArrayBlockingQueue<>(500))` recebe uma rajada de 400 tasks simultâneas, cada uma com 100 ms de I/O. Quantas threads existirão no pool durante a rajada? Quanto tempo leva para drenar? Se o objetivo era usar as 100 threads, qual mudança mínima alcança isso?
 
 ### Avançado
 
-**A1 — Benchmark de threading:**
-Implemente um benchmark JMH comparando: (a) `ThreadPoolExecutor` com 50 threads, (b) `newVirtualThreadPerTaskExecutor`, e (c) `newVirtualThreadPerTaskExecutor` com pinning intencional (usando `synchronized` + sleep). Use 500 tasks com I/O simulado de 20ms. Analise os resultados e explique os números obtidos.
+**A1.** Implemente um benchmark JMH comparando `ThreadPoolExecutor` de 50 threads, `newVirtualThreadPerTaskExecutor()`, e virtual threads com `parallelism=2, maxPoolSize=2`, para 500 tasks de 20 ms de I/O simulado. **Antes de executar**, calcule o piso analítico de cada configuração e escreva-o no cabeçalho do benchmark. Depois execute e explique qualquer divergência entre o piso e o medido.
 
----
+**A2.** Implemente, com `StructuredTaskScope` do JDK 25 (JEP 505, preview), um serviço que busca preço (API externa, ~50 ms), estoque (banco, ~30 ms) e avaliações (cache, ~5 ms) em paralelo, completando em ~50 ms e não em ~85 ms, cancelando as demais se qualquer uma falhar e com timeout total de 200 ms. Explique por que a mesma coisa feita com três `CompletableFuture` não oferece a mesma garantia de cancelamento.
 
-**A2 — StructuredConcurrency:**
-Implemente um serviço de produto que busca em paralelo: preço (API externa, 50ms), estoque (DB, 30ms), e avaliações (cache, 5ms). Use `StructuredTaskScope.ShutdownOnFailure()`. O serviço deve: (a) completar em ~50ms em vez de 85ms, (b) cancelar as outras subtasks se qualquer uma falhar, (c) ter timeout de 200ms no total.
+**A3.** Um serviço em JDK 25 com virtual threads não melhorou após a migração. O JFR, com threshold padrão, não mostra `jdk.VirtualThreadPinned`; o async-profiler em modo wall mostra a maior parte do tempo dentro de um método de uma biblioteca de cliente Redis. Descreva o processo completo de diagnóstico: como confirmar ou descartar pinning de forma conclusiva, quais duas causas residuais investigar, como distinguir pinning de simples espera por recurso a jusante, e o que fazer se a biblioteca não puder ser trocada.
 
----
+<details>
+<summary><strong>Gabarito comentado</strong></summary>
 
-**A3 — Diagnóstico end-to-end:**
-Um serviço Spring Boot 3.2 com `spring.threads.virtual.enabled=true` não melhorou após migração. JFR mostra `jdk.VirtualThreadPinned` frequente. async-profiler wall-clock mostra tempo em `redis.clients.jedis.Connection.readWithCheckingBroken()`.
+**B1:** (a) Goetz: `N = 4 × 0,80 × (1 + 80/8) = 4 × 0,80 × 11 = 35,2` → 35 threads. (b) Little: `L = 100 × 0,088 = 8,8` requisições em voo. (c) **Use o de Little, 8,8 — arredondado para cima com folga, algo entre 12 e 15.** A divergência é informativa e é o ponto da questão: Goetz responde "quantas threads eu poderia manter ocupadas até saturar 80% da CPU" — é um **teto**, dado o hardware. Little responde "quantas eu preciso, dada a carga real". Como a carga atual exige apenas ~9, dimensionar 35 apenas reserva memória e adiciona pressão no escalonador sem servir nenhuma requisição a mais. O número de Goetz vira relevante se `λ` crescer: ele diz até onde dá para ir antes de o gargalo virar CPU. Dimensionar por Goetz ignorando Little é o erro mais comum na aplicação da fórmula.
 
-Descreva o processo completo de diagnóstico e resolução, incluindo: como confirmar o pinning, como identificar a versão problemática do Jedis, qual versão corrigiu o problema (Jedis 3.x vs 4.x), e o que fazer se atualizar a biblioteca não for possível.
+**B2:** (1) `Executors.newFixedThreadPool` usa `LinkedBlockingQueue` **ilimitada**: com um milhão de tasks submetidas mais rápido do que 10 threads conseguem processar, a fila cresce até o `OutOfMemoryError`. Correção: `ThreadPoolExecutor` com `ArrayBlockingQueue` limitada e `CallerRunsPolicy`, que faz o produtor desacelerar. (2) `i` não é efetivamente final, então capturá-la na lambda é **erro de compilação**. Correção: `final int item = i;` dentro do laço. O segundo problema é trivial e o primeiro é o que derruba produção — mas note que o erro de compilação impede que o outro seja descoberto em teste.
 
-*Resposta esperada:* Jedis 3.x usa `synchronized` em operações de socket. Fix: migrar para Jedis 4.x ou Lettuce (reativo, sem pinning). Se impossível: usar `VirtualThreadPinningThreadFactory` (workaround) ou manter um pool de plataforma separado para operações Jedis.
+**B3:** *Ganham:* (i) serviço HTTP que chama outros serviços — cada chamada bloqueia em socket NIO, ponto de unmount, a carrier vai atender outra requisição; (ii) fan-out para muitas fontes com agregação — a concorrência desejada excede em muito o número de núcleos, e manter isso em threads de plataforma custaria gigabytes de stack; (iii) consumo de fila com processamento leve e I/O dominante — mesma mecânica. *Não ganham:* (i) trabalho puramente de CPU — não existe ponto de unmount, a VT ocupa a carrier de ponta a ponta e o resultado é idêntico a um pool de N núcleos com overhead adicional de agendamento; (ii) trabalho que bloqueia em frame nativo (JNI/FFM) — a continuation não pode ser capturada, a carrier fica presa, e o scheduler ainda paga a compensação criando threads de plataforma extras. O critério em todos os casos é o mesmo: **existe ponto de unmount, e o tempo bloqueado é muito maior que o custo da transição?**
+
+**I1:** *O que já se sabe:* o gargalo não é CPU nem o pool de threads da aplicação — é o pool de conexões, e as 200 threads estão pagando memória e escalonamento para esperar. *Três números a coletar:* (1) `HikariCP activeConnections` versus `maximumPoolSize` — o pool está realmente saturado ou as conexões estão sendo retidas por vazamento?; (2) a **duração real das queries** (`W_query`), que alimenta `L = λ × W`; (3) o `connectionTimeout` e a taxa de `SQLTransientConnectionException`, que dizem se as requisições estão falhando ou apenas esperando. *Por que aumentar pode ser errado:* três razões. Se as conexões estão sendo retidas por vazamento (falta de `try-with-resources`) ou por query lenta, aumentar o pool adia o sintoma e piora o problema. Se o banco é o gargalo real, mais conexões apenas transferem a fila para dentro dele, onde a contenção de lock e o custo de contexto por conexão são maiores — o throughput agregado pode **cair**. E se o banco tem `max_connections` global compartilhado com outros serviços, você resolve o seu incidente causando o de outro. A sequência correta é: medir `W_query`, aplicar Little, comparar com a capacidade declarada do banco, e só então dimensionar — tratando o resultado como um teto que precisa ser defendido por backpressure a montante.
+
+**I2:** *Problema 1 — recurso escasso em `ThreadLocal`.* Com um pool de 200, existiam no máximo 200 `Session` e 200 conexões. Com virtual threads criadas por requisição, cada VT recebe a sua: dez mil requisições simultâneas tentam abrir dez mil conexões, e o banco recusa muito antes disso. *Problema 2 — vazamento.* Não há `remove()` nem fechamento: com threads de pool as `Session` eram reaproveitadas (mascarando o vazamento); com VTs efêmeras, cada uma abandona uma conexão não fechada. *Reescrita:*
+
+```java
+class SessionManager {
+    private final DataSource ds;   // HikariCP dimensionado por Little
+
+    public void handle(Request req) {
+        try (Connection c = ds.getConnection();
+             Session s = new Session(c)) {
+            s.execute(req.query());
+        }
+    }
+}
+```
+
+O recurso escasso volta para um pool explícito e o tempo de vida passa a ser o do bloco. Se houvesse necessidade de propagar **contexto** (usuário, trace id) pela cadeia de chamadas, aí sim `ScopedValue` — mas contexto e cache de recurso são problemas diferentes, e é justamente confundi-los que produz este bug.
+
+**I3:** *Quantas threads:* **10**. As 400 tasks chegam, 10 vão para as threads do core e as outras 390 cabem na fila de 500 — que **aceita**. Como a fila nunca recusa, o pool nunca cresce acima do core, e `maximumPoolSize = 100` é configuração morta durante toda a rajada. *Tempo para drenar:* `⌈400/10⌉ × 100 ms = 4.000 ms` — quarenta vezes o tempo de uma task, com 90 threads disponíveis e nunca criadas. *Mudança mínima:* reduzir a fila para forçar a recusa. Com `ArrayBlockingQueue<>(10)`, as primeiras 10 tasks vão para as core threads, 10 enfileiram e a 21ª faz a fila recusar — o pool então cresce até 100, e o tempo cai para `⌈400/100⌉ × 100 = 400 ms`. Alternativa mais direta: `SynchronousQueue`, que recusa sempre que não há worker livre, fazendo o pool crescer imediatamente até o teto. A lição é a da Seção 4: **em um `ThreadPoolExecutor`, o tamanho da fila é o que controla o crescimento do pool** — não a carga.
+
+**A1:** *Pisos analíticos:* (i) pool de 50 → `⌈500/50⌉ × 20 = 200 ms`; (ii) VT com defaults → ~20 ms, o próprio I/O, mais o custo de criar e agendar 500 VTs; (iii) VT com `parallelism=2, maxPoolSize=2` → também ~20 ms, **desde que haja pontos de unmount**, porque duas carriers bastam para gerenciar 500 VTs bloqueadas — este é o resultado que surpreende e é o objetivo do exercício. *Divergências esperadas e suas causas:* (i) medir acima de 200 ms no caso do pool é normal — há custo de fila e de escalonamento; (ii) o caso VT com defaults pode ficar em 30–60 ms por causa da criação das VTs, e esse delta é justamente o custo que a Seção 11 discute; (iii) se o caso `parallelism=2` ficar próximo de 5.000 ms (`⌈500/2⌉ × 20`), você acidentalmente introduziu um bloqueio **não desmontável** — provavelmente `synchronized` com frame nativo, ou um lock compartilhado entre as tasks — e o benchmark está medindo pinning em vez de agendamento. *O ponto do exercício é calcular antes:* um resultado abaixo do piso significa que o benchmark não fez o trabalho (dead-code elimination, tasks não aguardadas); acima, que existe um custo não modelado. Sem o piso escrito antes, qualquer número parece plausível.
+
+**A2:** Ver a Seção 11 para a API. O timeout total entra como `Joiner` com deadline ou por `scope.join()` com limite de tempo, dependendo da forma disponível na preview em uso — verifique contra o JavaDoc da sua build, porque a API está em preview e mudou entre revisões. *Por que `CompletableFuture` não dá a mesma garantia:* três motivos. (1) `CompletableFuture.cancel()` **não interrompe** a thread que executa a task — ele apenas completa o future excepcionalmente; a computação continua consumindo o recurso a jusante até terminar sozinha. (2) Não existe relação estrutural entre o escopo léxico e o tempo de vida das tasks: se o método retornar por exceção antes do `join`, as tasks continuam rodando, órfãs, sem ninguém para observar o resultado nem o erro. (3) A propagação de exceção é por composição manual (`exceptionally`, `handle`), fácil de esquecer, e uma exceção não tratada em um estágio pode desaparecer em silêncio. O `StructuredTaskScope` resolve os três por construção: o `close()` do try-with-resources **espera e cancela**, o escopo léxico delimita o tempo de vida, e o `Joiner` define a política de erro de forma explícita.
+
+**A3:** *Passo 1 — descartar o falso negativo.* O threshold padrão de 20 ms de `jdk.VirtualThreadPinned` esconde exatamente o caso patológico: pinning curto e altíssima frequência. Refazer a coleta com `jfr configure jdk.VirtualThreadPinned#threshold=1ms` antes de qualquer conclusão. *Passo 2 — ler o stack trace, não presumir a causa.* Se houver eventos, o stack trace do evento diz onde. No JDK 25 as causas possíveis são duas: frame nativo (JNI/FFM) entre o bloqueio e a base da pilha, ou bloqueio dentro de `<clinit>`. `synchronized` **não** é candidato — e essa é a diferença entre este gabarito e o conselho que ainda circula. *Passo 3 — distinguir pinning de espera legítima.* São observacionalmente parecidos e a distinção é decisiva. Pinning: as **carriers** ficam ocupadas, o número de carriers cresce em direção a `maxPoolSize` (visível no thread dump como threads `ForkJoinPool` numerosas), e há eventos `VirtualThreadPinned`. Espera por recurso: as carriers ficam **ociosas**, as VTs acumulam em `jdk.ThreadPark` no frame do pool de conexões, e não há evento de pinning nenhum. O segundo caso é o do Caso 1 da Seção 8 e se resolve dimensionando o downstream, não mexendo em threading. *Passo 4 — mitigar sem trocar a biblioteca.* Isolar as chamadas que passam pelo caminho nativo em um `ExecutorService` de plataforma pequeno e dedicado, mantendo o resto do fluxo em VTs; dimensionar esse pool por Little sobre a latência daquelas chamadas; e, se a compensação estiver criando carriers demais, limitar `jdk.virtualThreadScheduler.maxPoolSize` para tornar o custo visível e limitado em vez de silencioso. Trocar a biblioteca por uma sem código nativo continua sendo a correção definitiva — mas agora por uma razão verificada, e não pela razão errada.
+
+</details>
 
 ---
 
 ## 13. Resumo Executivo
 
-- **Thread de plataforma custa ~1 MB de stack e 50–100 µs para criar** — o teto de threads no sistema é uma restrição física real, não uma escolha de design.
-- **Virtual Threads custam ~1–10 KB e ~1 µs para criar** — o teto prático é a memória do heap, que o GC gerencia automaticamente.
-- **VTs são ideais para workloads I/O-bound** — enquanto a VT espera I/O, a carrier executa outra VT; sem bloqueio de OS thread.
-- **VTs não ajudam em workloads CPU-bound** — sem I/O, a VT nunca cede a carrier; comportamento idêntico a thread de plataforma.
-- **Pinning é o principal problema de migração para VTs** — ocorre com `synchronized` + I/O em JDK ≤ 23; corrigido no JDK 24 (JEP 491).
-- **ThreadLocal é um anti-pattern com VTs** — com milhões de VTs, objetos em ThreadLocal causam OOM e esgotam recursos downstream. Use `ScopedValue`.
-- **O bottleneck muda após migração** — de threads para recurso downstream (conexões de banco, semáforos). Redimensionar HikariCP é obrigatório.
-- **Lei de Little dimensiona pools** — N_threads = λ × W; fórmula de Goetz adiciona headroom de CPU. Manter utilização < 70–80%.
-- **Filas ilimitadas causam OOM** — `Executors.newFixedThreadPool()` usa `LinkedBlockingQueue` sem limite; sempre usar `ArrayBlockingQueue` com `CallerRunsPolicy`.
-- **Thread names salvam tempo de debugging** — configure `Thread.ofVirtual().name("prefixo-", 0).factory()` em todos os pools e executors.
+- **Uma thread de plataforma custa cerca de 1 MB de stack reservada** (`ThreadStackSize = 1024` KB em Linux x86-64 e aarch64) mais uma entidade escalonável no kernel. O RSS acompanha o uso real da pilha, mas o teto de threads é uma restrição arquitetural concreta.
+- **Virtual threads não criam paralelismo; elas eliminam o custo de esperar.** A VT cede a carrier cooperativamente em pontos de bloqueio conhecidos — por isso resolvem I/O e não resolvem CPU.
+- **No JDK 24+ (JEP 491), `synchronized` não faz mais pinning.** A orientação de trocar por `ReentrantLock` está obsoleta, e `-Djdk.tracePinnedThreads` foi **removida**: é aceita na linha de comando e não faz nada.
+- **As causas residuais de pinning são frames nativos (JNI/FFM) e class initializers.** Detecção pelo evento JFR `jdk.VirtualThreadPinned` — cujo threshold padrão de **20 ms esconde justamente o caso patológico**.
+- **`jstack` não lista virtual threads.** O dump sai curto e a leitura natural é o oposto da realidade. Use `jcmd <pid> Thread.dump_to_file -format=json`.
+- **O `ThreadPoolExecutor` enfileira antes de crescer.** Ele só cria thread acima do core quando a fila **recusa** — com fila ilimitada, `maximumPoolSize` é configuração morta e `Executors.newFixedThreadPool` cresce a fila até o `OutOfMemoryError`.
+- **Dimensione com Little (`L = λ × W`) e trate a fórmula de Goetz como teto de CPU, não como alvo.** O alvo é o menor entre os dois e a capacidade real do recurso a jusante.
+- **A curva de fila é hiperbólica:** em 80% de utilização a espera já é ~4× o tempo de serviço; em 90%, ~9×. Headroom de 30% não é folga, é ficar do lado esquerdo da assíntota.
+- **Migrar para virtual threads remove o gargalo que escondia os outros.** O pool de threads também limitava a concorrência a jusante — ao removê-lo, esse limite precisa ser declarado explicitamente, ao lado do recurso que ele protege.
+- **`ThreadLocal` não é anti-pattern com VTs; cachear recurso caro por thread é.** `ScopedValue` (JEP 506, **final no 25**) substitui o uso como contexto; para cache, a resposta é um pool.
+- **Structured Concurrency continua preview no baseline (JEP 505, quinta rodada)**, com API redesenhada em torno de `StructuredTaskScope.open(Joiner...)` — `ShutdownOnFailure` e `ShutdownOnSuccess` foram removidas.
+- **Biased locking foi desabilitado no JDK 15 (JEP 374) e removido no 18** (JDK-8256425), por custo de manutenção do caminho de revogação — decisão anterior às virtual threads e sem relação com elas.
+- **Um lab comparativo só prova algo se respeitar o limite inferior analítico das duas variantes.** Calcule o piso antes de medir; um resultado abaixo dele significa que o experimento está errado.
 
 ---
 
 ## 14. Próximo Módulo
 
-Este módulo completou o Pilar 5 do Nível 1: você agora entende o Java Memory Model (1.5.1) e como threads funcionam — de plataforma a Virtual Threads (1.5.2). Sabe dimensionar pools, identificar pinning, evitar ThreadLocal com VTs, e migrar serviços I/O-bound para o novo modelo de concorrência do JDK 21.
+### Conexão com o Módulo 1.6.1
 
-O **Módulo 1.6.1 — JFR e async-profiler: Introdução** abre o Pilar 6 — Observabilidade. Você aprenderá a usar as duas ferramentas fundamentais de profiling da JVM: Java Flight Recorder (baixo overhead, sempre-ligado, ideal para produção) e async-profiler (CPU/memory/wall-clock profiling com resolução de microssegundos). Os conceitos de concorrência deste módulo se tornam concretos quando você vê, em um flame graph, exatamente quais threads estão bloqueadas em I/O, onde o pinning ocorre, e quanto tempo cada Virtual Thread passa em cada fase de execução.
+Este módulo fechou o Pilar 5 do Nível 1. Você sabe raciocinar sobre visibilidade entre threads (1.5.1) e sobre o custo, o escalonamento e o dimensionamento das threads em si (1.5.2). Em vários pontos a resposta foi "colete um JFR" ou "rode o async-profiler em modo wall" — sem explicar como essas ferramentas funcionam nem como ler o que produzem.
+
+O **Módulo 1.6.1 — JFR e async-profiler: Introdução** abre o Pilar 6 e paga essa dívida.
+
+### O que você aprenderá
+
+- Como o JFR funciona por dentro: buffers, eventos, thresholds — e por que o threshold padrão escondeu o pinning deste módulo.
+- Overhead real de profiling contínuo, e como medi-lo em vez de aceitar o número do marketing.
+- async-profiler: amostragem por `perf_events`, safepoint bias, e por que wall-clock e CPU respondem perguntas diferentes.
+- Como ler um flame graph — inclusive o que ele **não** consegue mostrar.
+- Custom events de JFR para instrumentar as métricas de pool e de concorrência deste módulo.
+
+### Evolução de conhecimento
+
+**Tabela 1.5.2-10 — Da concorrência à observabilidade**
+
+| Conceito em 1.5.2 | Como evolui em 1.6.1 |
+|---|---|
+| `jdk.VirtualThreadPinned` e seu threshold | O modelo de eventos do JFR e como calibrar uma configuração |
+| async-profiler `-e wall -t` | On-CPU × off-CPU, e por que a escolha do modo determina a resposta |
+| Thread dump por `jcmd` | Amostragem contínua em vez de instantâneo pontual |
+| Métricas de pool via JMX | Custom events de JFR correlacionados com a linha do tempo |
+| "Colete 60 s de JFR" | Quanto custa coletar, e como provar que a coleta não distorceu a medida |
 
 ---
 
-*Fontes canônicas:*
+### Leitura adicional canônica
 
-| Fonte | Por que ler |
-|---|---|
-| JEP 444 — Virtual Threads (GA JDK 21) | Especificação completa com decisões de design |
-| JEP 491 — Synchronize Virtual Threads without Pinning (JDK 24) | Corrige o principal problema de migração |
-| JEP 453 — Structured Concurrency (preview) | Futuro de concorrência estruturada |
-| Ron Pressler — "Virtual Threads: New Foundations for High-Scale Java Applications" (JVMLS 2022) | Explicação do autor do Project Loom |
-| Brian Goetz — *Java Concurrency in Practice*, Cap. 8 | Sizing de thread pools, fórmulas, trade-offs |
-| Heinz Kabutz — JavaSpecialists Newsletter #290 | Deep-dive de pinning com exemplos práticos |
+| Fonte | Tipo | Por que ler |
+|---|---|---|
+| [JEP 444 — Virtual Threads](https://openjdk.org/jeps/444) | JEP | A especificação final (JDK 21), com as decisões de projeto e os limites declarados pelos autores. |
+| [JEP 491 — Synchronize Virtual Threads without Pinning](https://openjdk.org/jeps/491) | JEP | O que mudou no JDK 24 e por quê — inclusive a remoção de `jdk.tracePinnedThreads`. Leitura obrigatória antes de aplicar qualquer conselho de pinning anterior a 2025. |
+| [JEP 506 — Scoped Values](https://openjdk.org/jeps/506) | JEP | Final no JDK 25. A alternativa a `ThreadLocal` para contexto, com o histórico das cinco previews. |
+| [JEP 505 — Structured Concurrency (Fifth Preview)](https://openjdk.org/jeps/505) | JEP | A API atual e a justificativa do redesenho em torno de `open()` e `Joiner`. |
+| [Ron Pressler — "Virtual Threads: New Foundations for High-Scale Java Applications"](https://www.infoq.com/articles/java-virtual-threads/) | Artigo | O modelo mental do autor do Loom: por que thread-per-request é o modelo certo e o que precisava mudar no runtime para viabilizá-lo. |
+| [Oracle — *Virtual Threads* (Core Libraries Guide, JDK 25)](https://docs.oracle.com/en/java/javase/25/core/virtual-threads.html) | Documentação | A referência operacional atualizada: escalonador, propriedades de sistema, diagnóstico e armadilhas de migração. |
+| Brian Goetz et al. — *Java Concurrency in Practice*, cap. 8 | Livro | Dimensionamento de pool, políticas de saturação e o raciocínio por trás da fórmula da Seção 3. As APIs são pré-Loom; o método de dimensionar, não. |
+| [OpenJDK — `Continuation.java`, `VirtualThread.java`](https://github.com/openjdk/jdk/tree/master/src/java.base/share/classes/jdk/internal/vm) | Código | Para quem quiser ver mount/unmount e a captura de continuation na fonte, sem intermediários. |

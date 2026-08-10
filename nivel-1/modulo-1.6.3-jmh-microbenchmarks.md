@@ -1,9 +1,10 @@
 # Módulo 1.6.3 — JMH: Microbenchmarks Corretos na JVM
 
-> **Pré-requisitos:** Módulo 1.4.1 (JIT Compilation), Módulo 1.6.1 (JFR e async-profiler)
+> **Pré-requisitos:** [Módulo 1.1.2 (Estatística para Performance)](modulo-1.1.2-estatistica-para-performance.md), [Módulo 1.4.1 (JIT Compilation)](modulo-1.4.1-jit-compilation.md), [Módulo 1.4.2 (Inlining e Escape Analysis)](modulo-1.4.2-inlining-escape-analysis.md), [Módulo 1.6.1 (JFR e async-profiler)](modulo-1.6.1-jfr-async-profiler-intro.md), [Módulo 1.6.2 (Flame Graphs)](modulo-1.6.2-flame-graphs.md)
 > **Tempo estimado:** 4–5 horas
 > **Pilar:** 6 — Profiling, Observabilidade & Diagnóstico
 > **Nível:** 1 — Foundations
+> **Baseline:** OpenJDK 25 LTS · JMH 1.37+ · Linux x86-64
 
 ---
 
@@ -11,10 +12,12 @@
 
 ### Qual problema isso resolve
 
-Benchmarks naïve na JVM são instrumentos de medição quebrados. As otimizações do JIT — dead code elimination, constant folding, inlining, loop unrolling — tornam benchmarks ingênuos completamente inválidos sem que o desenvolvedor perceba.
+Os dois módulos anteriores responderam **onde** o tempo é gasto. A resposta veio por amostragem, e amostragem tem resolução limitada: um flame graph diz com segurança que um callsite ocupa cerca de 45% do tempo, mas não distingue 45% de 43%. Isso basta para escolher o alvo. Não basta para decidir se a sua otimização funcionou.
+
+É aqui que quase todo mundo comete o mesmo erro: escreve um laço com dois `System.currentTimeMillis()` em volta.
 
 ```java
-// Este benchmark parece correto. Está fundamentalmente quebrado:
+// Parece correto. Está estruturalmente quebrado.
 long start = System.currentTimeMillis();
 for (int i = 0; i < 1_000_000; i++) {
     result = compute(i);
@@ -22,1154 +25,1023 @@ for (int i = 0; i < 1_000_000; i++) {
 System.out.println("Tempo: " + (System.currentTimeMillis() - start) + "ms");
 ```
 
-Problemas que invalidam este resultado:
-1. **Dead code elimination:** `result` não é usado fora do loop → JIT elimina o loop inteiro → tempo: 0ms.
-2. **Constant folding:** se `compute(i)` é pura e `i` é "constante" do ponto de vista do JIT → resultado pre-calculado.
-3. **Sem warm-up:** primeiras iterações rodam no interpretador (100× mais lento) → média distorcida.
-4. **Resolução de timer:** `currentTimeMillis()` tem resolução de 1–15ms no Windows — inútil para operações de microssegundos.
-5. **JIT re-compilation durante medição:** deoptimização e re-otimização acontecem dentro do loop de medição.
+Cinco defeitos independentes, cada um suficiente para invalidar o número:
 
-JMH (Java Microbenchmark Harness), criado por Aleksey Shipilëv no Oracle Labs, resolve todos esses problemas sistematicamente.
+1. **Dead code elimination.** `result` não é observado depois do laço. O C2 prova que o valor não afeta saída nenhuma e remove a computação — às vezes o laço inteiro.
+2. **Constant folding.** Se `compute` for pura e o argumento for constante do ponto de vista do compilador, o resultado é calculado em tempo de compilação.
+3. **Sem warm-up.** As primeiras milhares de execuções rodam no interpretador. A média mistura interpretador, C1 e C2 em proporções que dependem do tamanho do laço.
+4. **Resolução do relógio.** `currentTimeMillis` tem granularidade de milissegundos (pior ainda no Windows). Para operações de nanossegundos, o instrumento é mais grosso que a coisa medida.
+5. **Recompilação durante a medição.** Deoptimização e recompilação acontecem *dentro* da janela cronometrada, e o custo delas entra no resultado.
+
+Repare no que os cinco têm em comum: **nenhum deles produz erro**. O programa compila, roda, imprime um número plausível, e o número está errado. Um benchmark quebrado não falha — ele mente com confiança.
+
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.** Uma equipe substitui a biblioteca de serialização e mede a mudança com um laço cronometrado. O resultado indica ganho de uma ordem de grandeza, o PR é aprovado com entusiasmo, e o p99 em produção não se move. O reteste com JMH mostra ganho de alguns por cento. A diferença não estava na biblioteca: o benchmark antigo descartava o resultado da serialização, e o C2 eliminava boa parte do trabalho. O número de "uma ordem de grandeza" era, em boa medida, a medida de um laço vazio.
+
+O JMH (Java Microbenchmark Harness), do próprio OpenJDK, existe porque medir código na JVM exige lutar contra um compilador que foi projetado justamente para eliminar trabalho cujo resultado ninguém observa — e um benchmark é, por construção, código cujo resultado ninguém observa.
 
 ### Por que isso importa
 
-Microbenchmarks corretos são essenciais para:
-
-- **Validar otimizações:** confirmar que um fix de performance realmente melhorou, e quanto.
-- **Comparar alternativas:** `HashMap` vs `TreeMap`, `synchronized` vs `ReentrantLock`, JSON vs MessagePack.
-- **Detectar regressões em CI:** benchmarks rodando em cada PR detectam degradações antes de ir a produção.
-- **Guiar decisões de design:** escolher entre abordagens com dados, não suposições.
+| Uso | O que o JMH permite afirmar |
+|---|---|
+| Validar uma otimização | "A mudança reduziu 18% ± 2%" em vez de "ficou mais rápido" |
+| Escolher entre alternativas | Comparação com intervalo de confiança, não com impressão |
+| Detectar regressão em CI | Bloquear o merge com evidência quantificada |
+| Guiar design | Medir o custo real de uma abstração antes de adotá-la em escala |
 
 ### Impacto real em produção
 
-| Situação | Sem JMH | Com JMH |
+**Tabela 1.6.3-1 — O que muda com e sem medição correta**
+
+| Situação | Sem harness | Com JMH |
 |---|---|---|
-| "Otimizamos a serialização" | Benchmark ingênuo mostra 10× — pode ser DCE | Medição real mostra 1.3× — expectativa calibrada |
-| Comparação de algoritmos | Resultados invertem dependendo da ordem de execução | Resultados reproduzíveis com IC < 2% |
-| PR com regressão de 15× | Testes unitários passam — ninguém percebe | JMH no CI bloqueia o merge com evidência |
-| "TreeMap é mais rápido que HashMap" | Benchmark com estado contaminado confirma incorretamente | JMH correto mostra HashMap 3–5× mais rápido |
+| "Otimizamos a serialização" | ganho aparente enorme, possivelmente DCE | ganho real com IC, expectativa calibrada |
+| Comparação de estruturas | a ordem dos métodos altera o resultado | resultado reproduzível entre execuções |
+| PR com regressão | testes unitários passam, ninguém vê | gate no CI barra com número |
+| Decisão de arquitetura | "dizem que X é mais rápido" | custo medido no seu hardware e JDK |
 
-### Sintomas de benchmarks incorretos
+### Sintomas de benchmark incorreto
 
-- Resultados variam 10× entre runs do mesmo benchmark.
-- "0 ns/op" ou números impossíveis (método que faz cálculo pesado em 1ns).
-- Ordem de execução dos benchmarks afeta os resultados.
-- Ambiente de CI com 2 cores dá resultados completamente diferentes do desenvolvimento com 16 cores.
+- Resultados variam por múltiplos entre execuções idênticas.
+- Números impossíveis: operação com trabalho real medindo frações de nanossegundo.
+- A ordem de declaração dos métodos altera os resultados.
+- O resultado muda drasticamente ao acrescentar uma linha que apenas *usa* o valor computado.
+- Dev e CI discordam por muito mais do que a diferença de hardware explicaria.
 
 ---
 
 ## 2. Fundamentos Conceituais
 
-### Definições fundamentais
+### O modelo mental: amostrar × medir
 
-**JMH (Java Microbenchmark Harness):** framework oficial do OpenJDK para benchmarks de baixo nível em Java. Usa geração de código (annotation processor) para criar harness de medição preciso que contorna as otimizações do JIT.
+Este módulo e os dois anteriores usam instrumentos que respondem perguntas diferentes, e confundi-las é a origem de metade dos erros de método.
 
-**Dead code elimination (DCE):** otimização do JIT que remove código cujo resultado nunca é observado. O JIT prova que o valor computado não afeta nenhuma saída → elimina o código.
+**Tabela 1.6.3-2 — Profiling × benchmarking**
 
-**Constant folding:** otimização do JIT que pre-calcula expressões cujos operandos são constantes em compile-time. `Math.sqrt(4.0)` → substituído por `2.0` sem chamar `sqrt`.
+| | Profiling (1.6.1, 1.6.2) | Benchmarking (este módulo) |
+|---|---|---|
+| Pergunta | onde o tempo é gasto no sistema real | quanto custa **esta** operação isolada |
+| Método | amostragem estatística durante execução real | execução repetida e cronometrada de um trecho |
+| Entrada | a aplicação, sob carga real | um trecho extraído do contexto |
+| Resolução | ordem de grandeza de um frame | fração de nanossegundo, com IC |
+| Validade externa | **alta** — é o sistema de verdade | **baixa** — é o trecho fora do sistema |
+| Falha típica | escolher o relógio errado | medir outra coisa sem perceber |
 
-**Warm-up:** período em que o JIT compila o código de interpretado para nativo. Benchmarks medidos durante warm-up capturam o interpretador, não o código otimizado.
+A assimetria da última linha é o ponto. O profiler tem validade externa alta e resolução baixa; o microbenchmark tem o inverso. **Um resultado de JMH é uma medida precisa de algo que talvez não seja o seu sistema** — o método inlina diferente quando está sozinho, o cache do processador está quente de um jeito que nunca estaria em produção, e a distribuição dos dados de entrada é a que você escolheu.
 
-**Blackhole:** objeto especial do JMH que "consome" valores de forma que o JIT não pode provar que não são usados — impedindo DCE sem overhead mensurável.
+> **Insight:** por isso a sequência correta é sempre profiler → Amdahl → JMH, nunca JMH primeiro. O profiler diz onde vale mexer; Amdahl diz quanto o ganho vale; o JMH mede o ganho com precisão. Começar pelo JMH produz otimizações precisamente medidas de código que não importa.
 
-**Fork:** execução do benchmark em uma JVM separada com estado JIT limpo. Cada fork começa do zero, eliminando contaminação de JIT history entre benchmarks.
+### Definições
 
-**Steady state:** estado em que o código está totalmente compilado pelo JIT (tier 4, C2) e as otimizações se estabilizaram. É o que se quer medir.
+**JMH.** Harness do OpenJDK para medição de trechos curtos. Um *annotation processor* gera, em tempo de compilação, o código de medição que cerca o seu método — os laços, o cronômetro, o consumo dos resultados e a coordenação entre threads.
 
-**`@State`:** classe anotada que contém o estado do benchmark — campos usados pelos métodos `@Benchmark`. Inicializado antes da medição, fora do loop cronometrado.
+**Dead code elimination (DCE).** Remoção, pelo compilador, de código cujo resultado não é observável. Coberta em [1.4.2](modulo-1.4.2-inlining-escape-analysis.md).
 
-### Terminologia técnica
+**Constant folding.** Substituição de uma expressão por seu resultado quando os operandos são constantes para o compilador. Um campo `static final` de tipo primitivo é constante; um campo de instância não-final, não.
+
+**Blackhole.** Objeto do JMH que consome um valor de forma que o compilador não consiga provar que ele é descartável — o mecanismo que impede DCE sem introduzir custo relevante.
+
+**Fork.** Execução em uma JVM nova. O JMH forka **por benchmark**: cada método `@Benchmark` roda em sua própria JVM (ou várias, com `@Fork(n)`), começando com perfil de JIT vazio.
+
+**Warm-up.** Fase executada mas **não medida**, cujo objetivo é levar o código ao regime permanente de compilação antes de a medição começar.
+
+**Steady state.** Estado em que a compilação convergiu e as medidas param de derivar. Não é o mesmo que "compilado em C2": deoptimização e recompilação podem tirar o código desse estado no meio da medição.
+
+**`@State`.** Classe que carrega os dados do benchmark, construída fora da janela cronometrada e passada ao método medido — evita que o custo de montar a entrada entre no resultado.
+
+### Terminologia
+
+**Tabela 1.6.3-3 — Termos da saída do JMH**
 
 | Termo | Significado |
 |---|---|
-| Iteration | Uma rodada de medição (ex: 1 segundo de execuções do método) |
-| Trial | Uma série completa de warm-up + measurement iterations em um fork |
-| Fork | Execução em JVM separada — elimina contaminação de JIT |
-| `ops/s` | Operações por segundo (modo Throughput) |
-| `µs/op` | Microssegundos por operação (modo AverageTime) |
-| IC (Intervalo de Confiança) | `±X` no resultado JMH — range de incerteza estatística |
-| `gc.alloc.rate.norm` | Bytes alocados por operação (medido pelo profiler `-prof gc`) |
-| Safepoint poll | Instrução inserida pelo JIT para permitir pausas do GC durante benchmark |
-| `@CompilerControl` | Anotação para controlar inlining do JIT em um método específico |
+| Iteration | uma janela de medição (por padrão, um tempo fixo, não uma contagem) |
+| `Cnt` | número de iterations agregadas, somando todos os forks |
+| `Score` | valor central da métrica |
+| `Error` | **semi-largura do intervalo de confiança de 99,9%** — não é desvio padrão |
+| `Units` | `ops/s` (Throughput), `ns/op` ou `µs/op` (AverageTime), percentis (SampleTime) |
+| `gc.alloc.rate.norm` | bytes alocados **por operação**, do profiler `gc` |
+| `·compiler.time.profiled` | tempo de compilação durante a medição, do profiler `comp` |
 
 ### Modos de benchmark
 
-| Modo | Output | Melhor para |
-|---|---|---|
-| `Throughput` | ops/s | Comparar throughput relativo, operações rápidas |
-| `AverageTime` | µs/op ou ns/op | Latência média de uma operação |
-| `SampleTime` | p50/p90/p99/p99.9/max | Tail latency, distribuição completa |
-| `SingleShotTime` | ms/op (uma execução) | Cold start, inicialização, estado inicial |
-| `All` | Todos os acima | Exploração inicial |
+**Tabela 1.6.3-4 — Modos e quando usar**
+
+| Modo | Saída | Melhor para | Cuidado |
+|---|---|---|---|
+| `Throughput` | ops/s | comparar taxa, operações muito rápidas | esconde a cauda |
+| `AverageTime` | tempo/op | latência típica de uma operação | é média — esconde a cauda |
+| `SampleTime` | p50/p90/p99/p99.9/máx | **distribuição e cauda** | overhead do relógio entra na amostra |
+| `SingleShotTime` | tempo de uma execução | cold start, inicialização, primeira chamada | sem warm-up, alta variância |
+| `All` | todos | exploração inicial | demorado |
+
+> **Armadilha:** `Throughput` e `AverageTime` reportam um valor central e **não dizem nada sobre a cauda**. Se a pergunta envolve p99 — e no [Módulo 1.1.2](modulo-1.1.2-estatistica-para-performance.md) ela quase sempre envolve —, o modo é `SampleTime`. Otimizar a média e regredir a cauda é um resultado possível, e os dois primeiros modos não conseguem mostrar isso.
 
 ### Níveis de `@Setup` / `@TearDown`
 
-| Level | Quando executa | Uso típico |
-|---|---|---|
-| `Trial` | Uma vez por fork | Inicializar estruturas pesadas, conexões |
-| `Iteration` | Uma vez por iteration (1s) | Reset de contadores, limpeza entre rodadas |
-| `Invocation` | Antes de CADA chamada | Raramente — overhead distorce medição se > 1µs |
+**Tabela 1.6.3-5 — Escopo de preparação**
+
+| Level | Executa | Uso adequado | Risco |
+|---|---|---|---|
+| `Trial` | uma vez por fork | montar estruturas caras, carregar dados | estado acumula ao longo da medição |
+| `Iteration` | a cada iteration | reset entre janelas | não isola invocações individuais |
+| `Invocation` | antes de **cada** chamada | último recurso | **o custo do setup entra na medida** |
+
+> **Armadilha:** `Level.Invocation` é a anotação mais perigosa do JMH. O tempo do setup não é subtraído, e ele quebra o pipeline do processador entre invocações. A própria documentação do JMH desaconselha seu uso salvo quando a operação medida dura muito mais que o setup. Para benchmarks de nanossegundos ele é sempre errado.
 
 ---
 
 ## 3. Base Teórica
 
-### Estatística de benchmarks: intervalos de confiança
+### O que o `Error` do JMH significa
 
-JMH reporta IC 99% (`± X`) para cada benchmark. Esse número é calculado a partir da variância entre iterations:
-
-```
-Dado N iterations com tempo médio t̄ e desvio padrão s:
-
-IC 99% = t̄ ± t_{α/2, N-1} × (s / √N)
-
-Para N=10 iterations, t_{0.005, 9} ≈ 3.25
-
-Exemplo:
-  Tempos (µs): 42.1, 41.8, 42.5, 42.0, 43.1, 41.9, 42.3, 42.7, 41.6, 42.4
-  t̄ = 42.24 µs, s = 0.43 µs
-  IC 99% = 42.24 ± 3.25 × (0.43 / √10) = 42.24 ± 0.44 µs
-
-Resultado JMH: 42.240 ± 0.441 µs/op  ← confiável (IC < 2%)
-
-Se IC > 10% do valor médio: benchmark instável
-  → Aumentar iterations ou fork
-  → Verificar interferência de GC ou JIT re-compilation
-```
-
-### Comparação de dois benchmarks: significância estatística
-
-Dois benchmarks com scores sobrepostos não podem ser distinguidos:
+O JMH executa `N` iterations (somadas entre forks), calcula a média e reporta:
 
 ```
-A: 42.0 ± 5.0 µs/op
-B: 44.0 ± 5.0 µs/op
-→ ICs se sobrepõem: diferença NÃO é estatisticamente significativa
-  (o intervalo de A inclui valores maiores que a média de B)
+Error = t(1 − α/2, N−1) × s / √N     com α = 0,001  →  IC de 99,9%
 
-A: 42.0 ± 1.0 µs/op
-B: 44.0 ± 1.0 µs/op
-→ ICs não se sobrepõem: diferença É significativa (B é ~5% mais lento)
+Exemplo com N = 10 iterations:
+  Tempos (µs): 42,1  41,8  42,5  42,0  43,1  41,9  42,3  42,7  41,6  42,4
+  média = 42,24 µs      desvio padrão s = 0,43 µs
+  t(0,9995; 9) ≈ 4,781
+  Error = 4,781 × 0,43 / √10 = 0,65 µs
 
-Regra: para afirmar que A > B, o IC inferior de B deve estar acima
-       do IC superior de A (ou usar t-test formal).
+Saída: 42,240 ± 0,650 µs/op   →  1,5% do valor central — utilizável
 ```
 
-### Effect size: o que a diferença significa na prática
+**Regra operacional:** `Error` acima de ~5% do `Score` significa que o benchmark não está pronto para sustentar comparações. Antes de aumentar iterations por reflexo, investigue a causa — variância alta quase sempre tem explicação, e a explicação costuma ser mais interessante que o benchmark:
 
-Além de significância estatística, avaliar relevância prática:
+| Sintoma | Causa provável | Como confirmar |
+|---|---|---|
+| primeiras iterations muito diferentes das últimas | warm-up insuficiente | `-prof comp` |
+| uma iteration isolada muito acima | pausa de GC | `-prof gc`, `-prof pauses` |
+| variância alta e uniforme | ruído da máquina, escalonamento, turbo/thermal | rodar isolado, fixar frequência |
+| forks discordam entre si | perfil de JIT diferente por fork | aumentar `@Fork` e comparar |
 
-```
-Diferença absoluta: B - A = 2.0 µs
-Diferença relativa: (B - A) / A = 4.7%
+> **Armadilha:** o `Error` não é desvio padrão nem erro padrão — é a semi-largura do IC de 99,9%. Material que trata esse número como "±1σ" subestima a incerteza por um fator de ~4,8 com 10 iterations.
 
-Relevância:
-  Em hot path chamado 1M vezes: 2µs × 1M = 2s por ciclo → relevante
-  Em path chamado 1x por request: 2µs em p99 de 500ms = 0.0004% → irrelevante
-
-Lei de Amdahl: speedup_max = 1 / (1 - p + p/speedup_método)
-  p = fração do tempo que o método representa no sistema completo
-  Se p = 0.001 (0.1%): speedup_max = 1.001× — não vale otimizar
-```
-
-### JIT tiered compilation e warm-up
-
-O HotSpot usa compilação em camadas (tiered compilation). Um benchmark não aquecido mede camadas erradas:
+### Comparar dois benchmarks: o erro que quase todo mundo comete
 
 ```
-Execuções do método    Nível de compilação     Velocidade relativa
-─────────────────────────────────────────────────────────────────
-1   – ~2.000           Nível 0: Interpretador   1× (baseline)
-2.000 – ~10.000        Nível 1-2: C1 simples    3–5×
-10.000 – ~20.000       Nível 3: C1 + profiling  5–10×
-> 20.000               Nível 4: C2 (full optim) 10–100×
+A: 42,0 ± 1,0 µs/op        B: 44,0 ± 1,0 µs/op
+Os intervalos NÃO se sobrepõem  →  a diferença É significativa.
 
-Warm-up adequado:
-  @Warmup(iterations=5, time=2s)
-  = ~10s de execução contínua antes de medir
-  = método chamado milhões de vezes → garantidamente em Nível 4
-
-Sintoma de warm-up insuficiente:
-  Primeiras iterations têm score muito diferente das últimas
-  JMH reporta: "iteration 1: 5.2µs, iteration 2: 4.8µs, ..., iteration 5: 0.9µs"
-  → Os primeiros valores eram C1; o último é C2
+A: 42,0 ± 5,0 µs/op        B: 44,0 ± 5,0 µs/op
+Os intervalos se sobrepõem  →  NADA foi demonstrado, em nenhuma direção.
 ```
+
+A assimetria entre esses dois casos é o ponto, e ela é ignorada com frequência:
+
+> **Armadilha:** intervalos **não sobrepostos** implicam diferença significativa. Intervalos **sobrepostos não implicam ausência de diferença** — é perfeitamente possível que dois intervalos se sobreponham e a diferença ainda seja estatisticamente significativa, porque o teste correto opera sobre a distribuição da *diferença*, não sobre a interseção dos dois intervalos. A leitura correta de intervalos sobrepostos é **"este experimento não decide"**, e a resposta é mais dados (mais forks, mais iterations) ou um teste formal sobre as amostras pareadas.
+
+Na prática, para decisões de engenharia: sobreposição significa que você ainda não sabe, e tratar "não sei" como "são iguais" é como um gate de CI aprova silenciosamente uma regressão real.
+
+### Significância estatística não é relevância prática
+
+```
+A = 42,0 µs/op   B = 44,0 µs/op   diferença = 2,0 µs (4,8%), estatisticamente sólida
+
+Em hot path executado 10⁶ vezes por segundo:  2 µs × 10⁶ = 2 s/s  → decisivo
+Em caminho executado 1× por request de 500 ms: 2 µs / 500 ms ≈ 0,0004% → irrelevante
+```
+
+A ponte entre a bancada e o sistema é a Lei de Amdahl, com `p` medido pelo profiler ([Módulo 1.6.2, §3](modulo-1.6.2-flame-graphs.md)) e o speedup do trecho medido aqui:
+
+```
+Redução de tempo no sistema = 1 − 1/Speedup,   Speedup = 1 / (1 − p + p/s)
+
+p = 0,30 (frame ocupa 30% no flame graph),  s = 1,5 (JMH mediu 1,5× no trecho)
+Speedup = 1/(0,70 + 0,20) = 1,11×  →  10% de redução no sistema
+```
+
+> **Insight:** o JMH fornece `s`; só o profiler fornece `p`. Um benchmark isolado, por mais preciso que seja, é incapaz de dizer se a otimização importa — ele mede o numerador de uma fração cujo denominador está em outro lugar.
+
+### Tiered compilation: o que o warm-up precisa alcançar
+
+O HotSpot compila em camadas, e a ordem dos níveis não é a que a numeração sugere:
+
+**Tabela 1.6.3-6 — Níveis de compilação do HotSpot**
+
+| Nível | Compilador | Profiling | Papel |
+|---|---|---|---|
+| 0 | interpretador | contadores | ponto de partida |
+| 1 | C1 | **nenhum** | **terminal** — método trivial, não vale profilar |
+| 2 | C1 | limitado (contadores) | desvio quando a fila do C2 está longa |
+| 3 | C1 | **completo** (contadores + tipo) | caminho normal antes do C2; código mais lento que o nível 1 |
+| 4 | C2 | usa o perfil do nível 3 | regime permanente |
+
+```mermaid
+flowchart LR
+    L0["Nível 0<br/>interpretador"] --> L3["Nível 3<br/>C1 + profiling completo"]
+    L3 --> L4["Nível 4<br/>C2"]
+    L3 -.->|"método trivial"| L1["Nível 1<br/>C1 sem profiling<br/>(terminal)"]
+    L0 -.->|"fila do C2 longa"| L2["Nível 2<br/>C1 + profiling limitado"]
+    L2 -.-> L3
+    L4 -.->|"uncommon trap"| L0
+```
+
+O caminho normal é **0 → 3 → 4**. O nível 3 é intencionalmente mais lento que o nível 1: ele carrega a instrumentação que produz o perfil de tipos de que o C2 depende. Um benchmark medido no nível 3 mede o custo do profiling, não o do código.
+
+**Thresholds no baseline** (conferidos em `compiler_globals.hpp`, tag `jdk-25+36`):
+
+| Flag | Default |
+|---|---|
+| `Tier3InvocationThreshold` | 200 |
+| `Tier3MinInvocationThreshold` | 100 |
+| `Tier3CompileThreshold` | 2000 |
+| `Tier4InvocationThreshold` | 5000 |
+| `Tier4MinInvocationThreshold` | 600 |
+| `Tier4CompileThreshold` | 15000 |
+
+```bash
+java -XX:+PrintFlagsFinal -version | grep -E 'Tier[34].*Threshold'
+```
+
+> **Armadilha:** esses números não são contadores simples de "chamou N vezes, compilou". O gatilho combina invocações e *backedges* e é **escalado pelo comprimento da fila de compilação** — sob carga, a JVM exige mais execuções antes de promover. Por isso a promoção não é determinística entre execuções, e por isso "chamei 20.000 vezes, logo está em C2" é uma inferência inválida.
+
+**A consequência para o warm-up** é que a duração correta não se calcula — se verifica:
+
+```bash
+# -prof comp reporta o tempo gasto compilando durante warm-up e durante a medição.
+java -jar target/benchmarks.jar -prof comp MeuBenchmark
+# Tempo de compilação relevante DURANTE a medição = o warm-up não terminou,
+# ou o código está sendo deoptimizado e recompilado dentro da janela medida.
+```
+
+> **Insight:** atingir o nível 4 não é o fim do warm-up. Uma *uncommon trap* joga o método de volta ao interpretador para recompilar com o perfil corrigido, e isso pode acontecer no meio da medição — tipicamente quando o benchmark exercita, tarde, um caminho que o perfil inicial não viu. É o que produz a iteration isolada muito mais lenta, frequentemente confundida com pausa de GC. `-prof comp` distingue as duas.
+
+### Resolução e custo do relógio
+
+`System.nanoTime()` tem nome enganoso: a unidade é o nanossegundo, a **resolução efetiva** não. Em Linux x86-64 a chamada é servida pelo vDSO e custa dezenas de nanossegundos, com granularidade da mesma ordem.
+
+Daí decorrem duas regras estruturais do JMH:
+
+1. **O tempo é medido em volta de um laço**, não de uma invocação. O harness executa o método repetidamente por uma janela de tempo e divide — só assim o custo do relógio se dilui.
+2. **O modo `SampleTime` é a exceção**, porque ali é preciso cronometrar invocações individuais para montar a distribuição. Por isso o `SampleTime` amostra apenas parte das invocações, e por isso operações de poucos nanossegundos têm sua distribuição distorcida pelo próprio relógio.
+
+> **Armadilha:** para operações abaixo de ~10 ns, nenhum modo mede uma invocação isolada com fidelidade. O instrumento correto é `@OperationsPerInvocation` sobre um laço interno (§11), aceitando que o que se mede é o custo **amortizado**, que não é a mesma coisa que a latência de uma chamada.
 
 ---
 
 ## 4. Funcionamento na JVM
 
-### Como o annotation processor do JMH gera código
+### O que o annotation processor gera
 
-JMH usa `jmh-generator-annprocess` para gerar código de benchmark em tempo de compilação:
-
-```
-Código do usuário:              Código gerado (simplificado):
-                                
-@Benchmark                      // BenchmarkClass_myMethod_jmhTest.java:
-public int myMethod() {         public void myMethod_avgt_jmhStub(
-    return compute(x);              InfraControl control,
-}                                   RawResults results,
-                                    BenchmarkClass_jmhState state,
-                                    Blackhole blackhole) {
-                                    long startTime = System.nanoTime();
-                                    long operations = 0;
-                                    do {
-                                        blackhole.consume(
-                                            state.myMethod() // chama seu código
-                                        );
-                                        operations++;
-                                    } while (!control.isDone());
-                                    results.operations = operations;
-                                    results.time = System.nanoTime() - startTime;
-                                }
-
-O loop gerado garante:
-  - Blackhole.consume() em todo resultado
-  - Timing com System.nanoTime() (resolução ~1ns em Linux)
-  - Controle de término por tempo (não por contagem)
-  - Overhead do loop subtraído calibração interna
-```
-
-### Blackhole: como previne DCE internamente
+O `jmh-generator-annprocess` gera, em tempo de compilação, uma classe por benchmark:
 
 ```java
-// Implementação simplificada do Blackhole:
-public final class Blackhole {
-    // Campos voláteis: JIT não pode provar que outro thread não lê
-    public volatile Object o1;
-    public volatile Object o2;
+// Forma simplificada do stub gerado (modo AverageTime):
+public void meuMetodo_avgt_jmhStub(InfraControl control, RawResults results,
+                                   MeuBenchmark_jmhState state, Blackhole blackhole) {
+    long operations = 0;
+    long realTime = 0;
+    result_ = 0;
+    long startTime = System.nanoTime();
+    do {
+        blackhole.consume(state.meuMetodo());   // ← seu método
+        operations++;
+    } while (!control.isDone);                  // término por TEMPO, não por contagem
+    results.startTime = startTime;
+    results.stopTime  = System.nanoTime();
+    results.operations = operations;
+}
+```
 
-    public final void consume(Object obj) {
-        // Alterna entre o1 e o2 para evitar que JIT elimine a escrita:
-        if (tlr > tlrMask) {
-            o1 = obj;
-        } else {
-            o2 = obj;
-        }
-    }
+Quatro propriedades do código gerado importam para a leitura do resultado:
 
-    public final void consume(int value) {
-        // Para primitivos: campos voláteis int
-        if (tlr > tlrMask) { i1 = value; } else { i2 = value; }
+- O laço termina por **tempo**, não por contagem — é o que permite ao JMH dar janelas de duração previsível independentemente da velocidade do método.
+- Todo valor retornado passa por um `Blackhole`.
+- O `@State` é acessado através de um objeto, não de campos estáticos — o que impede constant folding de campos não-finais.
+- O laço é minimalista **de propósito**: qualquer coisa a mais nele seria medida junto.
+
+> **Armadilha:** o JMH **não subtrai** nenhum baseline do seu resultado. Existe a crença difundida de que ele mede o overhead do harness e o desconta automaticamente — não mede e não desconta, e as amostras oficiais (`JMHSample_11_Loops`, `JMHSample_34_SafeLooping`) existem justamente para mostrar por que subtrair baseline é inválido: o custo do harness não é aditivo e independente, ele interage com o inlining e com o pipeline do processador. O valor de rodar um método vazio como referência é **diagnóstico** — se ele não medir alguns poucos nanossegundos, o problema está no ambiente —, nunca aritmético.
+
+### Blackhole: dois mecanismos, e o do baseline é o segundo
+
+**Blackhole de biblioteca** (o clássico, usado quando o outro não está disponível). Os campos **não são voláteis** — volatile custaria muito mais que o próprio consumo. O truque é um desvio construído para que o compilador não consiga provar que o valor é descartável, cujo caminho caro quase nunca é tomado:
+
+```java
+// Forma da ideia, não o código real:
+public void consume(int value) {
+    if (value == this.i1 & value == this.i2) {   // condição praticamente nunca verdadeira
+        this.i1 = value;                          // ...mas o JIT não consegue provar isso
     }
 }
-
-// Por que funciona:
-// O JIT não pode provar que nenhuma outra thread lê o1/o2
-// → Deve manter o valor "vivo" → Não pode eliminar a computação que o produziu
-// Overhead: ~1ns por consume() — desprezível para métodos > 10ns
 ```
 
-### Como o JIT interage com benchmarks JMH
+**Compiler blackhole** (o do baseline). Desde o JMH 1.34, em JDK 17+, o harness detecta suporte da JVM e passa a usar um *intrinsic* dedicado (`-XX:CompileCommand=blackhole,...`): o compilador reconhece a chamada, mantém o valor vivo e **não gera código nenhum** para consumi-lo. O custo cai praticamente a zero e o efeito colateral sobre o código vizinho some.
 
-Otimizações que JMH previne ou controla:
+O JMH informa qual dos dois está em uso, logo no início da saída:
 
-**1. Dead Code Elimination (DCE):**
-```java
-// JIT vê:
-int result = heavyCompute(x);  // result nunca lido depois
-// → Elimina heavyCompute(x)
-
-// JMH previne via Blackhole.consume(result) ou return result
+```
+# Blackhole mode: compiler (auto-detected, use -Djmh.blackhole.mode to override)
 ```
 
-**2. Constant Folding:**
-```java
-// JIT vê: Math.sqrt(4.0) → sempre 2.0 → substitui por constante
-// JMH previne via @State com campo não-final:
-@State(Scope.Benchmark)
-class S { double value = 4.0; } // não final → JIT não assume constante
-```
+> **Insight:** vale ler essa linha antes de qualquer resultado. Se aparecer `full blackhole` em vez de `compiler`, você está pagando alguns nanossegundos por `consume()` — irrelevante para um método de microssegundos, dominante para um de 2 ns. Material anterior a 2022 descreve apenas o mecanismo antigo, e as conclusões sobre "overhead do Blackhole" que ele tira não valem no baseline.
 
-**3. Loop Unrolling:**
-```java
-// JIT pode unroll o loop de medição → métricas de "por iteração" distorcidas
-// JMH controla: usa loops calibrados com threshold de iterações
-// e mede "overhead do loop" separadamente (via baseline)
-```
+### As quatro otimizações contra as quais o harness trabalha
 
-**4. Inlining indesejado:**
+**1. Dead code elimination.**
 ```java
-// JIT pode inlinar callee no caller, mudando o que está sendo medido:
 @Benchmark
-public int measureCaller() {
-    return helper(); // JIT inlina helper() → mede código inlinado, não chamada
+public void quebrado() { Math.sqrt(valor); }    // resultado descartado → some
+
+@Benchmark
+public double correto() { return Math.sqrt(valor); }   // JMH consome o retorno
+```
+
+**2. Constant folding.**
+```java
+@State(Scope.Benchmark)
+public class S {
+    static final double CONST = 4.0;  // constante para o JIT → dobrada
+    double campo = 4.0;               // campo de instância não-final → recalculado
 }
+```
+O que torna um valor "constante" para o C2 não é o literal no código-fonte, e sim a impossibilidade de ele mudar: `static final` primitivo é constante; campo de instância acessado por referência, não.
 
-// Controlar com @CompilerControl:
-@CompilerControl(CompilerControl.Mode.DONT_INLINE)
-private int helper() { return heavyCompute(); }
+**3. Loop unrolling.** Um laço dentro do `@Benchmark` é candidato a *unrolling* e a vetorização, e nesse caso o custo por elemento medido não é o custo de uma execução isolada. Isso não é um defeito a corrigir — é o comportamento real do JIT — mas precisa ser declarado ao interpretar o número.
+
+**4. Inlining.** O C2 inlina o método medido dentro do stub gerado. Isso é desejável (é o que acontece em produção), mas significa que **um método medido isoladamente pode ser inlinado de forma diferente de quando está no sistema**, com contexto de tipos diferente. É a principal fonte de divergência entre o ganho medido na bancada e o observado em produção — e é por isso que a §11 trata `@CompilerControl` como instrumento de investigação, não de "correção".
+
+### Fork: por que cada benchmark começa do zero
+
+```mermaid
+flowchart TD
+    subgraph f0["@Fork(0) — nunca use"]
+        A0["JVM do runner"] --> B0["benchmark A"] --> C0["benchmark B"] --> D0["benchmark C"]
+        D0 --> E0["perfil de tipos de A e B<br/>contamina a compilação de C"]
+    end
+    subgraph f3["@Fork(3) — cada benchmark, suas próprias JVMs"]
+        A3["benchmark A: JVM 1, JVM 2, JVM 3"]
+        B3["benchmark B: JVM 4, JVM 5, JVM 6"]
+        C3["benchmark C: JVM 7, JVM 8, JVM 9"]
+    end
 ```
 
-### Fork e estado JIT: por que cada fork começa do zero
+O JMH forka **por benchmark**, não por suíte: cada método `@Benchmark` recebe suas próprias JVMs, e o `Cnt` da saída agrega as iterations de todas elas.
 
-```
-Sem fork (@Fork(0)):
-  JVM 1: benchmark A → benchmark B → benchmark C
-  Estado JIT da JVM:
-    Após A: JIT compilou código de A, criou perfil de frequência
-    B inicia: JIT history de A pode influenciar compilação de B
-    C inicia: JIT history de A+B contamina C
-  → Resultados não reproduzíveis, ordem-dependentes
+O que se contamina sem fork é concreto, não abstrato: o perfil de tipos de um callsite. Se o benchmark A exercita `List` apenas com `ArrayList`, o callsite fica monomórfico e é inlinado. Se em seguida o benchmark B usa `LinkedList` no mesmo caminho de código, o callsite vira bimórfico, o C2 deoptimiza e recompila — e B paga um custo que só existe porque A rodou antes. Inverter a ordem inverte o resultado.
 
-Com @Fork(3):
-  Fork 1 (JVM nova): benchmark A | benchmark B | benchmark C
-  Fork 2 (JVM nova): benchmark A | benchmark B | benchmark C  
-  Fork 3 (JVM nova): benchmark A | benchmark B | benchmark C
-  
-  Cada JVM começa com JIT profile vazio.
-  Cada benchmark vê o mesmo estado JIT inicial.
-  Resultados de 3 forks agregados: média e IC refletem variação real.
-```
+> **Insight:** múltiplos forks servem a um segundo propósito, além de isolar. Variação **entre** forks captura uma fonte de incerteza que iterations dentro de um fork não capturam: a própria não-determinação da compilação. Dois forks do mesmo código podem convergir para decisões de inlining diferentes. Com `@Fork(1)` você mede um desses caminhos e reporta um IC estreito que subestima a incerteza real.
 
 ---
 
 ## 5. Ferramentas e Instrumentação
 
-### Setup do projeto JMH
+### Projeto
 
 ```xml
-<!-- pom.xml — configuração completa para JMH 1.37 -->
+<properties>
+    <jmh.version>1.37</jmh.version>
+    <maven.compiler.release>25</maven.compiler.release>
+</properties>
+
 <dependencies>
     <dependency>
         <groupId>org.openjdk.jmh</groupId>
         <artifactId>jmh-core</artifactId>
-        <version>1.37</version>
+        <version>${jmh.version}</version>
     </dependency>
     <dependency>
         <groupId>org.openjdk.jmh</groupId>
         <artifactId>jmh-generator-annprocess</artifactId>
-        <version>1.37</version>
+        <version>${jmh.version}</version>
         <scope>provided</scope>
     </dependency>
 </dependencies>
 
-<build>
-    <plugins>
-        <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-shade-plugin</artifactId>
-            <version>3.5.1</version>
-            <executions>
-                <execution>
-                    <phase>package</phase>
-                    <goals><goal>shade</goal></goals>
-                    <configuration>
-                        <finalName>benchmarks</finalName>
-                        <transformers>
-                            <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                                <mainClass>org.openjdk.jmh.Main</mainClass>
-                            </transformer>
-                            <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
-                        </transformers>
-                    </configuration>
-                </execution>
-            </executions>
-        </plugin>
-    </plugins>
-</build>
+<build><plugins>
+    <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.5.1</version>
+        <executions><execution>
+            <phase>package</phase>
+            <goals><goal>shade</goal></goals>
+            <configuration>
+                <finalName>benchmarks</finalName>
+                <transformers>
+                    <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                        <mainClass>org.openjdk.jmh.Main</mainClass>
+                    </transformer>
+                    <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                </transformers>
+            </configuration>
+        </execution></executions>
+    </plugin>
+</plugins></build>
 ```
 
-### Anotações essenciais com explicação de cada parâmetro
+> **Armadilha:** o `ServicesResourceTransformer` não é opcional. Sem ele, o shade jar perde os arquivos `META-INF/services` e o JMH não encontra os benchmarks gerados nem os profilers — o sintoma é "No matching benchmarks", com o código correto.
+
+### Anotações
 
 ```java
-@BenchmarkMode(Mode.AverageTime)
-// Throughput: ops/s | AverageTime: µs/op | SampleTime: percentis | SingleShotTime: cold
+@BenchmarkMode(Mode.AverageTime)             // ver Tabela 1.6.3-4
+@OutputTimeUnit(TimeUnit.NANOSECONDS)        // unidade da saída
+@Warmup(iterations = 5, time = 2)            // time sem timeUnit = segundos
+@Measurement(iterations = 10, time = 2)
+@Fork(value = 3, jvmArgs = {"-Xms1g", "-Xmx1g", "-XX:+UseG1GC"})
+@State(Scope.Benchmark)                      // Thread | Benchmark | Group
+public class MeuBenchmark {
 
-@OutputTimeUnit(TimeUnit.MICROSECONDS)
-// Granularidade do resultado: NANOSECONDS para operações rápidas, MICROSECONDS para médias
-
-@Warmup(iterations = 5, time = 2, timeUnit = TimeUnit.SECONDS)
-// 5 rodadas de 2s cada = 10s de warm-up → JIT atinge tier 4 (C2)
-
-@Measurement(iterations = 10, time = 2, timeUnit = TimeUnit.SECONDS)
-// 10 rodadas de 2s cada = 20s de medição → IC estatístico confiável
-
-@Fork(value = 3, jvmArgs = {"-Xmx512m", "-Xms512m", "-XX:+UseG1GC"})
-// 3 JVMs separadas; jvmArgs controla condições idênticas ao ambiente alvo
-
-@State(Scope.Thread)
-// Thread: instância por thread | Benchmark: compartilhada | Group: por grupo
-public class MyBenchmark {
-
-    @Param({"10", "1000", "100000"})
-    // Executa o benchmark com cada valor — útil para medir comportamento por tamanho
+    @Param({"10", "1000", "100000"})         // executa uma vez por valor
     int size;
 
-    List<Integer> data;
+    List<Integer> dados;
 
     @Setup(Level.Trial)
     public void setup() {
-        data = new ArrayList<>(size);
-        IntStream.range(0, size).forEach(data::add);
+        dados = IntStream.range(0, size).boxed().collect(Collectors.toList());
     }
 
     @Benchmark
-    public int sumList() {
-        int sum = 0;
-        for (int x : data) sum += x;
-        return sum;   // retornar previne DCE — JMH consome automaticamente
+    public long soma() {                     // retornar já previne DCE
+        long s = 0;
+        for (int x : dados) s += x;
+        return s;
     }
 }
 ```
 
-### Executando benchmarks: comandos essenciais
+Sobre `jvmArgs`: fixar `-Xms` igual a `-Xmx` e declarar o coletor não é detalhe. Heap crescendo durante a medição é uma fonte de variância que se manifesta como iterations discrepantes, e o coletor default pode diferir entre a sua máquina e o CI.
+
+> **Armadilha:** `@State(Scope.Benchmark)` compartilha **uma** instância entre todas as threads. Com `@Threads(n) > 1` e estado mutável, você acaba medindo contenção sobre o próprio estado do benchmark. Para estado por thread, `Scope.Thread`; o compartilhamento deve ser uma escolha explícita, não um default herdado.
+
+### Execução
 
 ```bash
-# Build e execução completa:
-mvn clean package -q
-java -jar target/benchmarks.jar
-
-# Filtrar benchmarks por nome (regex):
-java -jar target/benchmarks.jar MyBenchmark
+mvn -q clean package
+java -jar target/benchmarks.jar -l                 # listar benchmarks
+java -jar target/benchmarks.jar MeuBenchmark       # filtro por regex
 java -jar target/benchmarks.jar ".*serialize.*"
 
-# Flags da linha de comando (sobrescreve anotações):
+# Sobrescrever anotações pela linha de comando:
 java -jar target/benchmarks.jar \
-  -wi 5    \   # warm-up iterations
-  -w  2s   \   # warm-up time
-  -i  10   \   # measurement iterations
-  -r  2s   \   # measurement time
-  -f  3    \   # forks
-  -t  4    \   # threads
-  MyBenchmark
+     -wi 5 -w 2s \      # warm-up: iterations e tempo
+     -i 10  -r 2s \     # medição: iterations e tempo
+     -f 3 \             # forks
+     -t 4 \             # threads
+     -jvmArgs "-Xms1g -Xmx1g" \
+     MeuBenchmark
 
-# Output JSON para CI e comparação programática:
-java -jar target/benchmarks.jar -rf json -rff results.json MyBenchmark
-
-# Listar todos os benchmarks disponíveis:
-java -jar target/benchmarks.jar -l
+# Saída estruturada para CI:
+java -jar target/benchmarks.jar -rf json -rff resultados.json MeuBenchmark
 ```
 
-### Profilers integrados do JMH
+### Profilers embutidos
+
+Todos abaixo existem no JMH 1.37 (`org.openjdk.jmh.profile`), e os três primeiros deveriam ser rotina:
+
+**Tabela 1.6.3-7 — Profilers do JMH**
+
+| `-prof` | O que entrega | Quando é indispensável |
+|---|---|---|
+| `gc` | `gc.alloc.rate.norm` (**bytes/op**), contagem e tempo de GC | **sempre** — é a métrica mais estável do JMH |
+| `comp` | tempo de compilação em warm-up e em medição | verificar se o warm-up terminou |
+| `safepoints` | quantidade e duração de safepoints na janela | variância inexplicada |
+| `pauses` | pausas detectadas acima de um limiar | idem |
+| `cl` | atividade de class loading | benchmarks que carregam classes durante a medição |
+| `stack` | amostragem simples de stack | primeira aproximação de onde o tempo vai |
+| `jfr` | grava um `.jfr` por fork | correlacionar com tudo do [Módulo 1.6.1](modulo-1.6.1-jfr-async-profiler-intro.md) |
+| `async` | integra o async-profiler (exige a lib nativa) | flame graph por benchmark |
+| `perfnorm` | contadores de hardware **por operação** (Linux) | ciclos/op, instruções/op, cache-misses/op |
+| `perfasm` | assembly anotado com ciclos (Linux + hsdis) | quando o "porquê" está no código gerado |
+| `perfc2c` | contenção de cache line entre núcleos (Linux) | false sharing ([Módulo 1.7.2](modulo-1.7.2-hardware-awareness.md)) |
 
 ```bash
-# GC profiler — imprescindível para detectar pressão de GC:
-java -jar target/benchmarks.jar -prof gc MyBenchmark
-# Saída adicional por benchmark:
-#   gc.alloc.rate          = MB/s alocados
-#   gc.alloc.rate.norm     = bytes/operação ← o mais importante
-#   gc.count               = número de GC collections durante o benchmark
-#   gc.time                = tempo total em GC
-
-# Stack profiler — sampling básico de CPU:
-java -jar target/benchmarks.jar -prof stack MyBenchmark
-
-# async-profiler integrado (JMH 1.35+):
+java -jar target/benchmarks.jar -prof gc MeuBenchmark
+java -jar target/benchmarks.jar -prof comp MeuBenchmark
+java -jar target/benchmarks.jar -prof perfnorm MeuBenchmark          # requer perf
+java -jar target/benchmarks.jar -prof jfr MeuBenchmark
 java -jar target/benchmarks.jar \
-  -prof "async:event=cpu;output=flamegraph;dir=/tmp/jmh-flames" \
-  MyBenchmark
-# Gera flame graph por benchmark — correlaciona hotspot com benchmark específico
-
-# perfnorm — contadores de hardware por operação (Linux, requer perf):
-java -jar target/benchmarks.jar -prof perfnorm MyBenchmark
-# Saída: cycles/op, instructions/op, branch-misses/op, cache-misses/op
-
-# perfasm — assembly gerado pelo JIT com anotações de perf:
-java -jar target/benchmarks.jar -prof perfasm MyBenchmark
-# Saída: código assembly do método benchmarkado com contagem de ciclos por instrução
+     -prof "async:libPath=/opt/async-profiler/lib/libasyncProfiler.so;output=flamegraph;dir=/tmp/flames" \
+     MeuBenchmark
 ```
+
+> **Insight:** `gc.alloc.rate.norm` é o número mais confiável que o JMH produz. Tempo varia com frequência de clock, vizinhos na máquina e temperatura; **bytes por operação é determinístico** — dado o mesmo código e as mesmas entradas, é o mesmo valor em qualquer hardware. Para um gate de CI, é uma métrica muito melhor que latência: não gera falso positivo por ruído de máquina, e alocação é justamente o que muda quando alguém introduz uma regressão sem perceber.
+
+`perfnorm` e `perfasm` exigem `perf` e `kernel.perf_event_paranoid` permissivo; `perfasm` exige ainda a biblioteca `hsdis` disponível para a JVM. As mesmas condições do [Módulo 1.6.1, §5](modulo-1.6.1-jfr-async-profiler-intro.md).
 
 ---
 
 ## 6. Metodologia Prática
 
-### Processo de desenvolvimento de benchmark confiável
+### Do alvo ao número confiável
 
-```
-1. DEFINIR o que medir
-   └── "Quero medir o throughput de serialização JSON com Jackson
-        em objetos de 10, 100, e 1000 campos"
-
-2. ISOLAR a variável
-   └── O benchmark deve medir APENAS a serialização — não:
-       - Construção do objeto (mover para @Setup)
-       - Parsing do resultado (benchmark separado)
-       - I/O de rede (pertence a benchmark de integração)
-
-3. ESCREVER o benchmark
-   └── @State com dados de entrada em @Setup(Level.Trial)
-   └── @Benchmark que retorna ou consume o resultado
-   └── @Param para variação de entrada
-
-4. VALIDAR a sanidade
-   └── Resultado = 0 ns? → DCE provável
-   └── Variance > 20%? → Interferência de GC, JIT re-compilation
-   └── Ordem de execução muda resultados? → Falta de fork
-
-5. INTERPRETAR com cuidado
-   └── ICs se sobrepõem? → Diferença não é significativa
-   └── Diferença percentual × frequência de chamada = impacto real?
-   └── Condições do benchmark representam produção?
-
-6. INTEGRAR ao CI
-   └── Threshold: benchmark não pode regredir > 10% vs baseline
-   └── Armazenar results.json por PR para comparação histórica
+```mermaid
+flowchart TD
+    A["0. O profiler já apontou o alvo?<br/>(1.6.2) e Amdahl já disse que vale?"] -->|não| Z["volte ao profiler —<br/>JMH primeiro mede o irrelevante com precisão"]
+    A -->|sim| B["1. ISOLAR<br/>o que entra na janela medida e o que vai para @Setup"]
+    B --> C["2. ESCREVER<br/>@State, retorno ou Blackhole, @Param"]
+    C --> D["3. SANIDADE<br/>método vazio ≈ poucos ns?<br/>dobrar o trabalho dobra o tempo?"]
+    D -->|falhou| C
+    D --> E["4. ESTABILIDADE<br/>Error < 5%? -prof comp limpo na medição?"]
+    E -->|falhou| F["diagnosticar a variância<br/>(warm-up, GC, safepoints, máquina)"]
+    F --> E
+    E --> G["5. INTERPRETAR<br/>ICs decidem? -prof gc? efeito × p de Amdahl"]
+    G --> H["6. VALIDAR NO SISTEMA<br/>o ganho previsto apareceu no p99 real?"]
 ```
 
-### Fluxo de decisão: qual modo usar
+O passo 6 é o que separa medição de teatro. Um ganho de bancada que não aparece no sistema é informação valiosa: significa que `p` estava errado, que o inlining difere entre bancada e produção, ou que a distribuição de entradas do benchmark não é a de produção. Nos três casos, o aprendizado está na divergência.
 
-```
-O que você quer medir?
-│
-├─ Quantas operações por segundo (comparação relativa)?
-│   └─ Mode.Throughput
-│
-├─ Tempo médio por operação (latência média)?
-│   └─ Mode.AverageTime + OutputTimeUnit.MICROSECONDS
-│
-├─ Distribuição de latência (p99, p99.9)?
-│   └─ Mode.SampleTime — único modo que mostra tail latency
-│
-├─ Quanto tempo demora a primeira execução (cold start)?
-│   └─ Mode.SingleShotTime com @Warmup(iterations=0)
-│
-└─ Explorar sem saber o que esperar?
-    └─ Mode.All — mostra todos os modos simultaneamente
-```
-
-### Checklist de validação de benchmark
+### Os dois testes de sanidade que não podem ser pulados
 
 ```java
-// Antes de publicar resultados de um JMH benchmark:
-
-// 1. IC < 5%?
-//    Resultado: 42.3 ± 0.8 µs/op  ← OK (1.9%)
-//    Resultado: 42.3 ± 9.1 µs/op  ← RUIM (21.5%) → aumentar iterations/forks
-
-// 2. Varredura de sanidade — método identidade deve ser ~1ns:
+// 1. Referência: um método sem trabalho deve custar poucos nanossegundos.
+//    NÃO para subtrair do resultado — para detectar ambiente doente.
 @Benchmark
-public int baseline() { return 1; }  // se >> 1ns: overhead de harness alto
+public void referencia() { }
 
-// 3. Teste de DCE — dobrar trabalho deve dobrar tempo:
-@Benchmark
-public int single() { return compute(x); }
-
-@Benchmark
-public int double_work(Blackhole bh) {
-    bh.consume(compute(x));
-    return compute(x + 1);  // se tempo não dobrou: DCE ou caching
-}
-
-// 4. Teste de warm-up adequado:
-// Rode com -wi 1 e -wi 10 — resultados devem ser idênticos
-// Se diferem > 10%: warm-up insuficiente
+// 2. Teste de proporcionalidade: dobrar o trabalho deve ~dobrar o tempo.
+//    Se não dobrar, há DCE, folding ou cache em algum lugar.
+@Benchmark public double umaVez()  { return Math.sqrt(x); }
+@Benchmark public double duasVezes() { return Math.sqrt(x) + Math.sqrt(x + 1); }
 ```
+
+O segundo teste é o mais poderoso do módulo, porque detecta o modo de falha silenciosa. Um benchmark com DCE parcial parece perfeitamente saudável — resultado plausível, IC estreito, reprodutível — e o teste de proporcionalidade é o único sinal barato de que algo está sendo eliminado.
+
+### Matriz de decisão de modo
+
+| A pergunta é… | Modo | Complemento obrigatório |
+|---|---|---|
+| "quantas operações por segundo?" | `Throughput` | `-prof gc` |
+| "quanto custa uma operação?" | `AverageTime` | `-prof gc` |
+| "qual o p99?" | `SampleTime` | `-prof gc`, `-prof pauses` |
+| "quanto custa a primeira vez?" | `SingleShotTime` | `@Warmup(iterations = 0)`, muitos forks |
+| "não sei ainda" | `All` | rodar uma vez, escolher, refazer |
 
 ---
 
 ## 7. Hands-on / Laboratório
 
-### Setup
+### Ambiente
 
-```bash
-cd lab-1.6.3
-mvn clean package -q
-java -jar target/benchmarks.jar -l  # listar benchmarks disponíveis
+| Item | Valor |
+|---|---|
+| SO / arquitetura | Linux x86-64 (glibc) |
+| JDK | OpenJDK 25 (Temurin) — registre `java -version` no relatório |
+| JMH | 1.37+ |
+| Build | Maven 3.9+ |
+| Recursos mínimos | 4 cores **dedicados**, 4 GB RAM |
+| Tempo esperado | ~40 min de execução + análise |
+| Condições | máquina sem outra carga; idealmente sem turbo variável |
+
+```dockerfile
+FROM eclipse-temurin:25-jdk
+RUN apt-get update && apt-get install -y --no-install-recommends maven linux-perf \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /lab
+# Execute com --cpus=4 e, para -prof perfnorm/perfasm,
+# --security-opt seccomp=unconfined --cap-add SYS_ADMIN
 ```
 
-### Benchmark 1: estruturas de dados (complexidade algorítmica)
+### O objetivo: fechar o ciclo dos três módulos
+
+O laboratório mede, **com precisão**, os mesmos quatro gargalos que o [Módulo 1.6.2, §7](modulo-1.6.2-flame-graphs.md) localizou por amostragem. O produto final não é uma tabela de números — é a **comparação entre as duas leituras**: onde o flame graph e o JMH concordam, onde discordam, e por quê.
+
+### Benchmark 1 — os quatro gargalos
 
 ```java
+// src/main/java/lab/BottleneckBenchmark.java
 package lab;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.openjdk.jmh.annotations.*;
-import org.openjdk.jmh.infra.Blackhole;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 @BenchmarkMode(Mode.AverageTime)
-@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
 @Warmup(iterations = 5, time = 2)
 @Measurement(iterations = 10, time = 2)
-@Fork(value = 3, jvmArgs = {"-Xmx256m", "-Xms256m"})
-@State(Scope.Thread)
-public class CollectionBenchmark {
+@Fork(value = 3, jvmArgs = {"-Xms1g", "-Xmx1g"})
+@State(Scope.Benchmark)
+public class BottleneckBenchmark {
 
-    @Param({"100", "10000", "1000000"})
-    int size;
+    private static final ObjectMapper MAPPER_COMPARTILHADO = new ObjectMapper();
+    private static final Logger LOG = LoggerFactory.getLogger(BottleneckBenchmark.class);
+    private static final Pattern SKU_COMPILADO = Pattern.compile("^[A-Z]{3}-[0-9]{4}$");
 
-    List<Integer> arrayList;
-    Set<Integer> hashSet;
-    Map<Integer, Integer> hashMap;
-    int[] lookupKeys;
+    @Param({"20", "200"})
+    int itens;
+
+    Map<String, Object> pedido;
+    List<String> skus;
 
     @Setup(Level.Trial)
     public void setup() {
-        arrayList = new ArrayList<>(size);
-        hashSet   = new HashSet<>(size * 2);
-        hashMap   = new HashMap<>(size * 2);
-        lookupKeys = new int[1000];
         Random rng = new Random(42);
+        skus = new ArrayList<>(itens);
+        for (int i = 0; i < itens; i++) skus.add(String.format("SKU-%04d", rng.nextInt(10_000)));
+        pedido = new HashMap<>();
+        pedido.put("id", 1);
+        pedido.put("items", skus);
+        pedido.put("total", 99.99);
+    }
 
-        for (int i = 0; i < size; i++) {
-            arrayList.add(i);
-            hashSet.add(i);
-            hashMap.put(i, i * 2);
+    // ── 1. ObjectMapper por chamada × instância compartilhada ──────────
+    @Benchmark public String mapperPorChamada() throws Exception {
+        return new ObjectMapper().writeValueAsString(pedido);
+    }
+    @Benchmark public String mapperCompartilhado() throws Exception {
+        return MAPPER_COMPARTILHADO.writeValueAsString(pedido);
+    }
+
+    // ── 2. Mensagem de log construída antes da chamada × parametrizada ─
+    //     O nível de debug está DESLIGADO no logback.xml do lab.
+    @Benchmark public void logConcatenado() {
+        for (String sku : skus) LOG.debug("processando " + sku + " do pedido " + pedido);
+    }
+    @Benchmark public void logParametrizado() {
+        for (String sku : skus) LOG.debug("processando {} do pedido {}", sku, pedido);
+    }
+    @Benchmark public void loggerResolvidoPorChamada() {
+        for (String sku : skus) {
+            LoggerFactory.getLogger(BottleneckBenchmark.class)
+                         .debug("processando {} do pedido {}", sku, pedido);
         }
-        for (int i = 0; i < lookupKeys.length; i++) {
-            lookupKeys[i] = rng.nextInt(size);
-        }
     }
 
-    // O(n) — degradação linear com tamanho
-    @Benchmark
-    public void arrayListContains(Blackhole bh) {
-        for (int key : lookupKeys) bh.consume(arrayList.contains(key));
+    // ── 3. Pattern compilada por chamada × constante ───────────────────
+    @Benchmark public int patternPorChamada() {
+        int ok = 0;
+        for (String sku : skus) if (Pattern.compile("^[A-Z]{3}-[0-9]{4}$").matcher(sku).matches()) ok++;
+        return ok;
+    }
+    @Benchmark public int patternConstante() {
+        int ok = 0;
+        for (String sku : skus) if (SKU_COMPILADO.matcher(sku).matches()) ok++;
+        return ok;
     }
 
-    // O(1) amortizado
-    @Benchmark
-    public void hashSetContains(Blackhole bh) {
-        for (int key : lookupKeys) bh.consume(hashSet.contains(key));
+    // ── 4. Acúmulo com '+' × StringBuilder pré-dimensionado ────────────
+    @Benchmark public String concatAcumulativa() {
+        String r = "";
+        for (String sku : skus) r = r + sku + ";";
+        return r;
     }
-
-    // O(1) amortizado — compara get vs contains
-    @Benchmark
-    public void hashMapGet(Blackhole bh) {
-        for (int key : lookupKeys) bh.consume(hashMap.get(key));
+    @Benchmark public String builderPreDimensionado() {
+        StringBuilder sb = new StringBuilder(skus.size() * 10);
+        for (String sku : skus) sb.append(sku).append(';');
+        return sb.toString();
     }
 }
 ```
 
-**Resultado esperado:**
-```
-CollectionBenchmark.arrayListContains  size=100        avgt  30       842 ±   12  ns/op
-CollectionBenchmark.arrayListContains  size=10000      avgt  30     85312 ±  943  ns/op
-CollectionBenchmark.arrayListContains  size=1000000    avgt  30   8753291 ± 8821  ns/op
-CollectionBenchmark.hashSetContains    size=100        avgt  30        48 ±    1  ns/op
-CollectionBenchmark.hashSetContains    size=10000      avgt  30        51 ±    2  ns/op
-CollectionBenchmark.hashSetContains    size=1000000    avgt  30        54 ±    3  ns/op
-CollectionBenchmark.hashMapGet         size=1000000    avgt  30        56 ±    2  ns/op
-
-→ arrayListContains: O(n) — 10000× mais lento com size=1M vs size=100
-→ hashSetContains: O(1) — praticamente constante
-```
-
-### Benchmark 2: ❌ broken vs ✅ correto — DCE e constant folding
+### Benchmark 2 — vendo os defeitos acontecerem
 
 ```java
+// src/main/java/lab/CorrectnessBenchmark.java
+package lab;
+
+import org.openjdk.jmh.annotations.*;
+import org.openjdk.jmh.infra.Blackhole;
+import java.util.concurrent.TimeUnit;
+
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 5, time = 1)
 @Measurement(iterations = 10, time = 1)
 @Fork(3)
 @State(Scope.Benchmark)
-public class CorrectnessDemo {
+public class CorrectnessBenchmark {
 
-    double value = 4.0;  // não-final: impede constant folding
+    static final double CONSTANTE = 4.0;   // static final primitivo: constante para o JIT
+    double campo = 4.0;                    // campo de instância: não é constante
 
-    // ❌ BROKEN: DCE elimina o cálculo (resultado não usado)
-    @Benchmark
-    public void brokenDCE() {
-        Math.sqrt(value);  // resultado ignorado → JIT elimina
-    }
+    @Benchmark public void referencia() { }                    // sanidade do ambiente
 
-    // ❌ BROKEN: constant folding (valor literal)
-    @Benchmark
-    public double brokenConstantFolding() {
-        return Math.sqrt(4.0);  // JIT calcula em compile-time
-    }
+    @Benchmark public void dce() { Math.sqrt(campo); }         // resultado descartado
+    @Benchmark public double folding() { return Math.sqrt(CONSTANTE); }
 
-    // ✅ CORRETO: retornar o resultado (JMH consume)
-    @Benchmark
-    public double correctReturn() {
-        return Math.sqrt(value);  // campo não-final → calculado a cada vez
-    }
+    @Benchmark public double correto() { return Math.sqrt(campo); }
+    @Benchmark public void corretoBlackhole(Blackhole bh) { bh.consume(Math.sqrt(campo)); }
 
-    // ✅ CORRETO: Blackhole explícito
-    @Benchmark
-    public void correctBlackhole(Blackhole bh) {
-        bh.consume(Math.sqrt(value));
-    }
+    // Teste de proporcionalidade: 'dobro' deve custar ~2× 'correto'.
+    @Benchmark public double dobro() { return Math.sqrt(campo) + Math.sqrt(campo + 1); }
 }
 ```
 
-**Como diagnosticar DCE:**
-```bash
-# Executar e comparar:
-java -jar target/benchmarks.jar CorrectnessDemo
-
-# Esperado:
-# brokenDCE:             ~0.3 ns/op  ← DCE eliminado o método
-# brokenConstantFolding: ~0.3 ns/op  ← JIT substituiu por constante
-# correctReturn:         ~4.0 ns/op  ← Math.sqrt() real
-# correctBlackhole:      ~4.1 ns/op  ← Math.sqrt() real + Blackhole overhead
-```
-
-### Benchmark 3: contadores concorrentes
-
-```java
-@BenchmarkMode(Mode.Throughput)
-@OutputTimeUnit(TimeUnit.SECONDS)
-@Warmup(iterations = 5, time = 2)
-@Measurement(iterations = 10, time = 2)
-@Fork(3)
-@State(Scope.Benchmark)
-public class CounterBenchmark {
-
-    AtomicLong atomic  = new AtomicLong();
-    LongAdder  adder   = new LongAdder();
-    volatile long vol  = 0;
-
-    // Synchronized counter
-    long synced = 0;
-    synchronized void syncedIncrement() { synced++; }
-
-    @Benchmark
-    @Threads(1)
-    public long atomicSingle() { return atomic.incrementAndGet(); }
-
-    @Benchmark
-    @Threads(8)
-    public long atomicContended() { return atomic.incrementAndGet(); }
-
-    @Benchmark
-    @Threads(8)
-    public void longAdderContended() { adder.increment(); }
-
-    @Benchmark
-    @Threads(8)
-    public void synchronizedContended() { syncedIncrement(); }
-}
-```
-
-**Resultado esperado com 8 threads:**
-```
-atomicContended:    ~150M ops/s  (CAS: contenção com 8 threads)
-longAdderContended: ~800M ops/s  (striped: sem contenção central)
-synchronizedContended: ~100M ops/s (monitor lock: mais lento)
-atomicSingle:      ~400M ops/s  (sem contenção: mais rápido que contended)
-
-→ LongAdder > AtomicLong sob alta contenção (módulo 1.5.1: por quê?)
-→ AtomicLong sem contenção (1 thread) > AtomicLong com 8 threads
-```
-
-### Executar com profiler GC
+### Execução
 
 ```bash
-# Ver alocações por operação (bytes/op):
-java -jar target/benchmarks.jar -prof gc CollectionBenchmark
+mvn -q clean package
 
-# Saída extra esperada:
-# gc.alloc.rate.norm = 0 B/op (hashSetContains — sem alocação)
-# gc.alloc.rate.norm = 0 B/op (arrayListContains — sem alocação)
-# Isso confirma que o bottleneck é CPU (scan linear), não GC
+# Corretude primeiro: se este falhar, nada mais vale.
+java -jar target/benchmarks.jar CorrectnessBenchmark -rf json -rff correctness.json
+
+# Os quatro gargalos, com alocação e com verificação de warm-up:
+java -jar target/benchmarks.jar BottleneckBenchmark -prof gc  -rf json -rff gargalos.json
+java -jar target/benchmarks.jar BottleneckBenchmark -prof comp
 ```
+
+### O que esperar
+
+> **Medido:** o que segue é **ordem de grandeza esperada e relações entre medidas**, não medição realizada. As relações são estáveis entre ambientes; os valores absolutos não são. Execute e obtenha os seus.
+
+**Em `CorrectnessBenchmark`:**
+
+- `referencia` na ordem de um nanossegundo ou menos. Se der muito mais, o ambiente está comprometido e nenhum outro número do lab vale.
+- `dce` e `folding` indistinguíveis de `referencia` — é assim que a eliminação se apresenta: como um método rápido, não como um erro.
+- `correto` e `corretoBlackhole` próximos entre si e claramente acima dos anteriores; a diferença entre eles é o custo do `Blackhole` (perto de zero se a saída disser `Blackhole mode: compiler`).
+- `dobro` na ordem do dobro de `correto`. **Se não for**, algo está sendo eliminado e você acabou de detectar isso com uma linha de código.
+
+**Em `BottleneckBenchmark`:**
+
+- `mapperPorChamada` deve dominar, com margem larga sobre `mapperCompartilhado`, e a diferença **cresce** com `itens=20` → `itens=200`? Não — ela é aproximadamente constante, porque o custo é de construção, não de tamanho. Confirmar isso é parte do exercício.
+- `patternPorChamada` × `patternConstante`: a diferença cresce proporcionalmente a `itens`, porque a compilação da regex acontece por item.
+- `logConcatenado` × `logParametrizado`: diferença grande em tempo **e**, sobretudo, em `gc.alloc.rate.norm`. Com o nível desligado, a versão parametrizada deve alocar perto de nada.
+- `loggerResolvidoPorChamada` × `logParametrizado`: diferença **modesta**, e visível em tempo e não em alocação — porque `getLogger` faz lookup em cache, não constrói Logger.
+- `concatAcumulativa` × `builderPreDimensionado`: a diferença cresce **mais rápido que linearmente** com `itens`, porque o acúmulo é quadrático em bytes copiados.
 
 ### Critério de sucesso
 
-- `hashSetContains` é ≥ 100× mais rápido que `arrayListContains` para `size=1000000`.
-- `brokenDCE` e `brokenConstantFolding` mostram < 1 ns/op (confirmando DCE/folding).
-- `correctReturn` e `correctBlackhole` mostram ~4 ns/op (Math.sqrt real).
-- `longAdderContended` tem throughput > `atomicContended` com 8 threads.
-- IC de todos os benchmarks < 5% do valor médio.
+1. `CorrectnessBenchmark` reproduz os cinco comportamentos acima, incluindo o teste de proporcionalidade.
+2. Você registrou, da saída, se o `Blackhole mode` é `compiler` ou `full`, e o que isso implica.
+3. Para cada um dos quatro pares, `Error` abaixo de 5% do `Score`, e `-prof comp` sem tempo de compilação relevante na fase de medição.
+4. Você determinou, **por sobreposição de intervalos**, quais pares têm diferença demonstrada e quais o experimento não decide.
+5. Você reportou `gc.alloc.rate.norm` de cada par e identificou qual dos quatro gargalos é primariamente de alocação e qual é primariamente de CPU.
+6. Você comparou `itens=20` com `itens=200` e classificou cada gargalo como custo **constante**, **linear** ou **quadrático** no tamanho da entrada.
+7. **O item que fecha os três módulos:** você comparou este resultado com o flame graph do [Módulo 1.6.2](modulo-1.6.2-flame-graphs.md) e explicou as divergências. Elas existem e são esperadas — o benchmark isola cada gargalo, enquanto no lab anterior eles competiam entre si e com o resto da aplicação; e o inlining difere entre os dois contextos.
+8. Para o gargalo com maior ganho medido, você aplicou Amdahl com o `p` do flame graph e previu a redução no sistema.
+
+> **Armadilha:** nada aqui autoriza a afirmar "corrigir X deixa a aplicação N vezes mais rápida". O JMH mediu o trecho isolado. A afirmação sobre o sistema exige o `p` do profiler — e o passo 8 existe para tornar esse encadeamento explícito, porque pular direto do número da bancada para a promessa de produção é o erro mais comum de quem acabou de aprender JMH.
 
 ---
 
 ## 8. Casos Reais
 
-### Caso 1 — "TreeMap mais rápido que HashMap? Benchmark quebrado."
+### Caso 1 — o benchmark que provava o impossível
 
-**Sistema:** equipe avaliando trocar `HashMap` por `TreeMap` para manter ordem de inserção (mal entendido — `LinkedHashMap` seria a escolha correta).
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.**
 
-**Benchmark original:**
-```java
-// Benchmark rodando na mesma JVM sem fork, compartilhando estado:
-@Benchmark public boolean treeMapGet()  { return treeMap.containsKey(key); }
-@Benchmark public boolean hashMapGet()  { return hashMap.containsKey(key); }
-// Resultado: TreeMap 30% mais rápido — impossível pela complexidade O(log n) vs O(1)
-```
+**Situação.** Uma equipe avalia trocar `HashMap` por uma estrutura ordenada e escreve um benchmark comparativo. O resultado indica a estrutura ordenada consistentemente mais rápida na busca — o que contradiz a complexidade das duas.
 
-**Root cause:** sem `@Fork`, o JIT compilou `treeMapGet()` primeiro — aquecendo o cache de classe `Integer` (usada como chave). Quando `hashMapGet()` rodou, encontrou um estado de cache diferente. A **ordem de declaração** dos métodos `@Benchmark` mudava o resultado em 50%.
+**O sinal de alerta.** Não foi o número em si: foi a descoberta de que **inverter a ordem de declaração dos métodos invertia o resultado**. Um benchmark cujo resultado depende da ordem não está medindo o código.
 
-**Fix com JMH correto:**
-```java
-@Fork(3)  // JVM separada por benchmark
-@State(Scope.Thread)
-public class MapBenchmark {
-    @Setup(Level.Trial)  // estado independente por fork
-    public void setup() { /* ... */ }
-    // Resultado correto: HashMap 3-5× mais rápido que TreeMap
-}
-```
+**Diagnóstico.** O benchmark rodava com `@Fork(0)`, tudo na mesma JVM. O primeiro método exercitava o callsite de comparação com um único tipo concreto, deixando-o monomórfico e inlinado; o segundo encontrava o callsite já poluído, com o C2 tendo deoptimizado e recompilado. A diferença medida era o custo dessa contaminação.
 
----
+**Correção.** `@Fork(3)` e `@State` construído em `@Setup(Level.Trial)`. Com isolamento, a ordem esperada pela complexidade se restabeleceu.
 
-### Caso 2 — "JMH detecta regressão de 15× que testes unitários ignoraram"
+**Lição metodológica.** Antes de aceitar um resultado surpreendente, tente quebrá-lo: inverta a ordem, mude o número de forks, rode em outra máquina. Um resultado que contradiz a teoria é quase sempre um defeito de medição — e quando não é, você tem algo publicável. Os dois desfechos justificam o teste; aceitar o número não justifica nenhum.
 
-**Sistema:** serviço de mensageria. PR "trivial" que mudou `byte[]` pre-alocado para `new byte[]`.
+### Caso 2 — a regressão que os testes não podiam ver
 
-**Mudança:**
-```java
-// Antes:
-private static final byte[] BUFFER = new byte[1024]; // reutilizado
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.**
 
-// Depois (PR):
-byte[] buffer = new byte[1024]; // alocado por chamada — "mais limpo"
-```
+**Situação.** Um PR de limpeza substitui um buffer reaproveitado por um buffer alocado a cada chamada, no caminho quente de serialização. Justificativa: "mais limpo, sem estado compartilhado".
 
-**Testes unitários:** passaram. Funcionalmente idêntico.
+**Por que os testes passaram.** Porque a mudança é **funcionalmente correta** — na verdade, mais correta: o buffer compartilhado tinha risco de concorrência. Nenhum teste unitário poderia reprovar isso.
 
-**JMH CI:**
-```
-BEFORE: SerializationBenchmark.serialize  avgt  30   42.3 ± 0.8  µs/op
-        gc.alloc.rate.norm               = 40 B/op
+**O que o gate de CI viu.** O benchmark do caminho de serialização acusou aumento em `gc.alloc.rate.norm` de exatamente o tamanho do buffer por operação, e um aumento de tempo bem menor, porém fora dos intervalos de confiança. O gate barrou pela **métrica de alocação**, não pela de tempo.
 
-AFTER:  SerializationBenchmark.serialize  avgt  30  634.1 ± 9.2  µs/op  ← 15× MAIS LENTO
-        gc.alloc.rate.norm               = 624 B/op  ← 15× mais alocação
+**A discussão que se seguiu.** A alocação em TLAB é barata, e por isso o custo direto era modesto. O problema estava adiante: naquela taxa de operações, o acréscimo por operação mudava a frequência de coletas young o suficiente para deslocar o p99 — um efeito que o benchmark **não** mede e que só o [Módulo 1.3.1](modulo-1.3.1-gc-foundations.md) explica.
 
-CI falhou: regressão detectada (+1399%)
-```
+**Desfecho.** Buffer por thread, resolvendo os dois problemas: sem estado compartilhado entre threads e sem alocação por operação.
 
-PR bloqueado automaticamente. Root cause: `new byte[1024]` × 10M ops/s = 10GB/s de alocação → GC a cada 100ms → p99 disparou.
-
-**Lição:** benchmarks JMH em CI detectam regressões de performance que testes unitários são estruturalmente incapazes de detectar.
+**Lição metodológica.** Duas. **Primeira:** `gc.alloc.rate.norm` é o melhor sinal de regressão para um gate de CI, porque é determinístico — não gera falso positivo por ruído de máquina, ao contrário do tempo. **Segunda:** o benchmark detectou a causa, não o efeito. O impacto real era de GC, em outra escala de tempo e em outra thread. Um microbenchmark é um detector de mudança de custo, não um simulador do sistema — e confundir as duas coisas leva tanto a ignorar regressões reais quanto a bloquear mudanças inofensivas.
 
 ---
 
 ## 9. Anti-patterns
 
-### Anti-pattern 1 — `@Fork(0)`: estado JIT contaminado
+### 1 — `@Fork(0)`
 
 ```java
-// ❌ NUNCA fazer:
-@Fork(0)
-public class ContaminatedBenchmark { ... }
-
-// Problema: todos os benchmarks rodam na JVM do runner
-// JIT history de benchmark A contamina compilação de benchmark B
-// Reprodutibilidade: zero — ordem de execução muda resultados em 20-50%
-
-// ✅ Correto: sempre @Fork(2) ou mais para benchmarks sérios
-@Fork(value = 3, jvmArgs = {"-Xmx512m"})
+@Fork(0)   // tudo na JVM do runner
 ```
 
----
+O perfil de tipos de um benchmark contamina a compilação do seguinte, e o resultado passa a depender da ordem. `@Fork(0)` tem exatamente um uso legítimo: rodar sob depurador. Para qualquer medição, `@Fork(2)` no mínimo — e com `@Fork(1)` você ainda perde a variância entre forks, que é uma fonte real de incerteza.
 
-### Anti-pattern 2 — Dead code elimination silencioso
+### 2 — Descartar o resultado
 
 ```java
-// ❌ Resultado não usado → JIT elimina:
-@Benchmark
-public void broken() {
-    String json = mapper.writeValueAsString(obj);  // resultado descartado
-    // JIT vê que 'json' nunca é usado → elimina a chamada inteira
-    // Tempo medido: ~0 ns (overhead do harness apenas)
+// ❌ o valor não é observado → pode ser eliminado
+@Benchmark public void quebrado() throws Exception {
+    mapper.writeValueAsString(obj);
 }
 
-// ✅ Retornar ou usar Blackhole:
-@Benchmark
-public String correct() {
-    return mapper.writeValueAsString(obj);  // JMH consume o resultado
+// ✅ retornar (o JMH consome) ou consumir explicitamente
+@Benchmark public String correto() throws Exception {
+    return mapper.writeValueAsString(obj);
 }
-
-// ✅ Ou com Blackhole explícito:
-@Benchmark
-public void correctBH(Blackhole bh) {
+@Benchmark public void corretoBH(Blackhole bh) throws Exception {
     bh.consume(mapper.writeValueAsString(obj));
 }
 ```
 
----
+O caso perigoso não é o total: é o **parcial**, em que parte do trabalho sobrevive e parte é eliminada. O número fica plausível e o teste de proporcionalidade é o que o denuncia.
 
-### Anti-pattern 3 — `@Setup(Level.Invocation)` para métodos rápidos
+### 3 — `@Setup(Level.Invocation)` em operação curta
 
 ```java
-// ❌ Setup por invocação para benchmark de nanosegundos:
-@Setup(Level.Invocation)  // executa ANTES de cada chamada
-public void clearList() {
-    list.clear();  // se list tem 1M elementos: O(n) = milissegundos
-}
-// Resultado: você está medindo list.clear(), não o benchmark real
+// ❌ o custo do clear() entra na medida
+@Setup(Level.Invocation)
+public void reset() { lista.clear(); }
 
-// ✅ Correto: pre-alocar cópias no Trial setup:
+// ✅ pré-construir instâncias no Trial e consumi-las em rodízio
 @Setup(Level.Trial)
 public void setup() {
-    copies = new List[10_000];
-    for (int i = 0; i < copies.length; i++) {
-        copies[i] = new ArrayList<>(originalData);
-    }
-    idx = 0;
+    copias = new ArrayList[1024];
+    for (int i = 0; i < copias.length; i++) copias[i] = new ArrayList<>(original);
 }
 
 @Benchmark
-public List<Integer> sort() {
-    List<Integer> list = copies[idx++ % copies.length]; // lista pré-pronta
-    Collections.sort(list);
-    return list;
+public List<Integer> ordena() {
+    List<Integer> l = copias[idx++ & 1023];
+    Collections.sort(l);
+    return l;
 }
 ```
 
----
+O JMH não subtrai o setup, e `Level.Invocation` ainda interfere no pipeline entre invocações.
 
-### Anti-pattern 4 — Comparar variantes que medem coisas diferentes
-
-```java
-// ❌ Comparação inválida — variáveis diferentes:
-@Benchmark public void varA() { new ArrayList<>(1000).add(item); } // cria lista
-@Benchmark public void varB() { existingList.add(item); }           // reutiliza lista
-
-// Não é comparação de ArrayList.add() — é comparação de (criação + add) vs add
-
-// ✅ Correto: isolar a variável sendo medida:
-@State(Scope.Thread)
-public class AddState {
-    List<Integer> list;
-    @Setup(Level.Iteration) public void reset() { list = new ArrayList<>(1000); }
-}
-
-@Benchmark public void varA(AddState s) { s.list.add(item); } // só mede add()
-@Benchmark public void varB(AddState s) { s.list.add(item); } // idêntico — baseline
-// Agora A e B medem exatamente a mesma coisa (útil para comparar implementações)
-```
-
----
-
-### Anti-pattern 5 — Usar benchmark para decidir sem contexto de produção
+### 4 — Comparar coisas diferentes
 
 ```java
-// ❌ "Benchmark mostrou que B é 3% mais rápido → usar B em produção"
-
-// Problemas:
-// 1. IC de 3% com ±2%: diferença dentro do erro estatístico
-// 2. Método chamado 1000x/request mas request é I/O-bound (99% em banco):
-//    ganho de 3% em 1% do tempo = 0.03% de ganho no p99 — irrelevante
-// 3. Benchmark usa dados uniformes; produção tem distribuição diferente (skew)
-
-// ✅ Correto: benchmark + Lei de Amdahl + representatividade dos dados:
-// - Medir fração p do método no sistema completo (via flame graph)
-// - Calcular impacto máximo: 1/(1-p+p/speedup)
-// - Só otimizar se impacto > 5% do p99 de produção
-// - Usar @Param com distribuição representativa de produção
+// ❌ A mede criação + inserção; B mede só inserção
+@Benchmark public void a() { new ArrayList<>(1000).add(item); }
+@Benchmark public void b() { listaExistente.add(item); }
 ```
 
----
+Toda comparação exige que os dois lados tenham exatamente a mesma fronteira. A regra prática: escreva os dois métodos e pergunte "o que está dentro da janela em um e fora no outro?". Se a resposta não for "nada", a comparação não é válida.
 
-### Anti-pattern 6 — Benchmark sem verificação de GC durante medição
+### 5 — Subtrair um baseline do resultado
 
 ```java
-// ❌ Benchmark que causa GC durante medição → variance alta, resultados ruins:
-@Benchmark
-public List<Map<String,Object>> createHeavyObjects() {
-    List<Map<String,Object>> list = new ArrayList<>();
-    for (int i = 0; i < 10_000; i++) {
-        list.add(Map.of("key", "value-" + i));
-    }
-    return list;
-}
-// Se GC pausa durante medição: iteration leva 3× mais que as outras
-// IC esplode: 2.3 ± 1.8 ms/op (78% de erro)
-
-// ✅ Usar -prof gc para quantificar:
-// java -jar benchmarks.jar -prof gc MyBenchmark
-// Se gc.count > 0 durante medição: aumentar heap ou reduzir alocação por iteração
-// Garantir: @Fork jvmArgs="-Xmx2g" ou usar dados menores por iteration
+// ❌ "meço o vazio e subtraio do medido"
+// tempo_real = medido - referencia
 ```
+
+O JMH não faz isso e você também não deve. O custo do harness não é aditivo nem independente: ele interage com inlining e com o pipeline, e a subtração pode produzir valores negativos ou artificialmente pequenos. O método vazio serve para **diagnosticar o ambiente**, não para corrigir aritmeticamente o resultado.
+
+### 6 — Concluir a partir de intervalos sobrepostos
+
+```
+A: 42,0 ± 5,0     B: 44,0 ± 5,0
+❌ "não há diferença entre A e B"
+✅ "este experimento não decide; preciso de mais dados ou de um teste formal"
+```
+
+O erro tem consequência assimétrica e prática: aceitar "não há diferença" faz um gate de CI aprovar regressões reais que ele apenas não teve resolução para ver.
+
+### 7 — Medir sem verificar o warm-up
+
+```bash
+# ❌ confiar que 5 iterations bastaram
+# ✅ verificar:
+java -jar target/benchmarks.jar -prof comp MeuBenchmark
+```
+
+Compilação acontecendo dentro da janela de medição significa que ou o warm-up não terminou, ou o código está sendo deoptimizado no meio da medida. Nos dois casos, o número mede transição, não regime permanente.
+
+### 8 — Benchmarcar sem ter perfilado
+
+```
+❌ "vou benchmarcar esta função para ver se vale otimizar"
+✅ profiler diz ONDE (p) → Amdahl diz SE VALE → JMH diz QUANTO (s)
+```
+
+Sem `p`, o resultado do JMH não se converte em previsão sobre o sistema. Medir com precisão o irrelevante é o desperdício mais bem documentado que existe.
 
 ---
 
 ## 10. Checklist Operacional
 
-### Antes de escrever o benchmark
+### Antes de escrever
 
-- [ ] Definido o que exatamente será medido (isolar a variável)?
-- [ ] Dados de entrada preparados em `@Setup(Level.Trial)` (fora do loop cronometrado)?
-- [ ] Resultado retornado ou consumido por `Blackhole` (prevenir DCE)?
-- [ ] `@State` com campos não-final para prevenir constant folding?
-- [ ] `@Param` adicionado para variar tamanho de entrada se relevante?
+- [ ] O profiler já identificou este trecho como relevante, e Amdahl já disse que o ganho fecha o gap?
+- [ ] A fronteira do que é medido está definida — o que fica no `@Setup` e o que fica na janela?
+- [ ] Se for comparação, os dois lados têm exatamente a mesma fronteira?
+- [ ] As entradas representam a distribuição de produção, ou a divergência está declarada?
 
-### Configuração do benchmark
+### Configuração
 
-- [ ] `@Fork(value ≥ 2)` para eliminar contaminação de JIT?
-- [ ] `@Warmup(iterations ≥ 5, time ≥ 1s)` para atingir steady state?
-- [ ] `@Measurement(iterations ≥ 10, time ≥ 1s)` para IC confiável?
-- [ ] Modo correto selecionado: `SampleTime` para tail latency?
-- [ ] `jvmArgs` no `@Fork` refletem condições de produção (heap, GC)?
+- [ ] `@Fork(≥ 2)` — nunca `@Fork(0)`?
+- [ ] `@Warmup` e `@Measurement` com iterations e tempo explícitos?
+- [ ] `jvmArgs` com `-Xms` = `-Xmx` e coletor declarado?
+- [ ] Modo adequado à pergunta — `SampleTime` se a pergunta envolve cauda?
+- [ ] `@State` com escopo correto, e campos que não devem ser dobrados **não** são `static final`?
+- [ ] Resultado retornado ou consumido por `Blackhole`?
 
-### Validação dos resultados
+### Validação (antes de acreditar em qualquer número)
 
-- [ ] IC < 5% do valor médio?
-- [ ] Teste de sanidade (método identidade ~1ns)?
-- [ ] Teste de DCE (dobrar trabalho dobra o tempo)?
-- [ ] `-prof gc` executado para verificar alocações por operação?
-- [ ] ICs de benchmarks comparados não se sobrepõem (diferença é real)?
-- [ ] Impacto avaliado pela Lei de Amdahl antes de otimizar?
+- [ ] O método de referência custa poucos nanossegundos?
+- [ ] O teste de proporcionalidade passa (dobrar o trabalho ~dobra o tempo)?
+- [ ] `Error` abaixo de 5% do `Score`?
+- [ ] `-prof comp` sem compilação relevante na fase de medição?
+- [ ] `-prof gc` executado, e `gc.alloc.rate.norm` registrado?
+- [ ] A linha `Blackhole mode` da saída foi lida?
+- [ ] Para comparações: os intervalos **decidem**, ou o experimento é inconclusivo?
 
-### Integração ao CI
+### Do número à decisão
 
-- [ ] Benchmark adicionado ao CI com threshold de regressão (ex: +10%)?
-- [ ] `results.json` armazenado por commit para comparação histórica?
-- [ ] Baseline atualizado após otimizações intencionais?
+- [ ] O efeito foi convertido em impacto no sistema via Amdahl, com `p` do profiler?
+- [ ] A mudança foi validada **no sistema real**, e não só na bancada?
+- [ ] A divergência entre o previsto e o observado foi explicada?
+
+### CI
+
+- [ ] O gate usa `gc.alloc.rate.norm` além de tempo?
+- [ ] O limiar foi calibrado contra a variância medida do próprio pipeline?
+- [ ] `-rf json` armazenado por commit para série histórica?
+- [ ] O baseline é atualizado deliberadamente após otimização intencional?
 
 ---
 
-## 11. Deep Dive — Nível Expert
+## 11. Deep Dive
 
-### `@CompilerControl`: controle fino de inlining
-
-```java
-import org.openjdk.jmh.annotations.CompilerControl;
-
-public class InliningControl {
-
-    // Forçar inlining (default para métodos pequenos):
-    @CompilerControl(CompilerControl.Mode.INLINE)
-    private int smallHelper() { return x + 1; }
-
-    // Proibir inlining — mede custo de chamada de método:
-    @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    private int measureCallOverhead() { return x + 1; }
-
-    // Proibir otimização completamente (para simular código não-otimizado):
-    @CompilerControl(CompilerControl.Mode.EXCLUDE)
-    private int noOptimization() { return expensiveCompute(); }
-}
-
-// Uso: quando você quer medir especificamente o overhead de chamada de método
-// vs o custo do código inlinado:
-@Benchmark
-public int withInlining() { return smallHelper(); }      // inlinado: ~1ns
-
-@Benchmark
-public int withoutInlining() { return measureCallOverhead(); } // call: ~3ns
-// Diferença = custo de uma chamada de método virtual
-```
-
-### perfasm: ver o assembly gerado pelo JIT
-
-```bash
-# Requer: hsdis (hotspot disassembler plugin)
-# Download: https://github.com/openjdk/jdk/tree/master/src/utils/hsdis
-
-# Rodar com perfasm:
-java -jar target/benchmarks.jar -prof perfasm \
-     -jvmArgs "-XX:+UnlockDiagnosticVMOptions -XX:+PrintAssembly" \
-     MyBenchmark.myMethod
-
-# Output (trecho):
-#   0x00007f3a4b1b2a40:   mov    %eax,%r11d    ; move resultado
-#   0x00007f3a4b1b2a43:   add    $0x1,%r11d    ; incremento
-#   0x00007f3a4b1b2a47:   mov    %r11d,%eax    ; salvar resultado
-#   0x00007f3a4b1b2a4a:   ret                  ; retornar
-
-# Por que usar:
-# - Ver se JIT vetorizou um loop (instruções ymm/xmm = SIMD)
-# - Confirmar que inlining aconteceu (método não aparece como call)
-# - Verificar que Blackhole não está sendo otimizado pelo JIT
-# - Detectar safepoint polls excessivos que adicionam overhead
-```
-
-### Comparação estatística formal com JMH Result Comparator
+### `@CompilerControl`: instrumento de investigação
 
 ```java
-// Comparar dois conjuntos de resultados JMH programaticamente:
-import org.openjdk.jmh.results.RunResult;
-import org.openjdk.jmh.results.format.*;
+@CompilerControl(CompilerControl.Mode.DONT_INLINE)
+private int semInline() { return x + 1; }
 
-// Executar e coletar resultados:
-Options opts = new OptionsBuilder()
-    .include("MyBenchmark")
-    .resultFormat(ResultFormatType.JSON)
-    .result("results.json")
-    .build();
-Collection<RunResult> results = new Runner(opts).run();
+@CompilerControl(CompilerControl.Mode.INLINE)
+private int comInline() { return x + 1; }
 
-// Para cada resultado, extrair IC e comparar:
-for (RunResult r : results) {
-    Statistics stats = r.getPrimaryResult().getStatistics();
-    System.out.printf("%s: %.3f ± %.3f %s/op (IC 99%%)%n",
-        r.getParams().getBenchmark(),
-        stats.getMean(),
-        stats.getConfidenceIntervalAt(0.99)[1] - stats.getMean(),
-        r.getParams().getTimeUnit());
+@CompilerControl(CompilerControl.Mode.EXCLUDE)   // nunca compila: fica interpretado
+private int interpretado() { return x + 1; }
+```
+
+Serve para responder perguntas específicas — "quanto custa a chamada em si?", "o ganho vem do inlining ou do algoritmo?" —, não para "corrigir" o benchmark. Proibir o inlining torna o número mais estável e **menos representativo**: em produção o método seria inlinado. Use para entender, reporte com o default.
+
+### `@OperationsPerInvocation` para operações muito curtas
+
+```java
+@Benchmark
+@OperationsPerInvocation(1024)
+public void muitoRapido(Blackhole bh) {
+    for (int i = 0; i < 1024; i++) bh.consume(op(i));
 }
 ```
 
-### JMH no CI: threshold de regressão automático
+O JMH divide o tempo por 1024. Isso reduz o peso relativo do harness, mas troca a pergunta: passa a medir o custo **amortizado sob um laço que o JIT pode desenrolar e vetorizar**, não a latência de uma chamada. Declare essa mudança ao reportar — as duas grandezas podem diferir por muito.
 
-```bash
-#!/bin/bash
-# ci-benchmark.sh — roda benchmarks e falha se houver regressão > 10%
-
-# Baseline (armazenado em artifact do CI):
-BASELINE="benchmarks-baseline.json"
-
-# Executar benchmarks do PR:
-java -jar target/benchmarks.jar \
-  -wi 5 -i 10 -f 2 \
-  -rf json -rff pr-results.json \
-  CriticalPathBenchmarks
-
-# Comparar com baseline:
-python3 compare-benchmarks.py \
-  --baseline "$BASELINE" \
-  --current pr-results.json \
-  --threshold 0.10 \
-  --fail-on-regression
-
-# compare-benchmarks.py:
-# - Parse os dois JSONs
-# - Para cada benchmark: calcular diferença percentual
-# - Se qualquer benchmark regredir > threshold: exit(1) → CI falha
-# - Reportar quais benchmarks regrediram e quanto
-```
-
-### Benchmarks de latência com `SampleTime` e percentis
+### `SampleTime` e a cauda
 
 ```java
 @BenchmarkMode(Mode.SampleTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
-@Warmup(iterations = 5, time = 2)
-@Measurement(iterations = 10, time = 5)  // mais tempo para amostrar tail events
-@Fork(3)
-@State(Scope.Benchmark)
-public class LatencyBenchmark {
-
-    @Benchmark
-    public String serializeWithJackson() throws Exception {
-        return MAPPER.writeValueAsString(data);
-    }
-}
-
-// Output de SampleTime:
-// Benchmark             p0.00  p0.50   p0.90   p0.99   p0.999  p1.00
-// serializeWithJackson   1.2µs  4.3µs  12.1µs  45.2µs  280µs  1200µs
-//                                              ^p99    ^GC pauses
-
-// O p99 alto (45µs vs p50 de 4µs) indica outliers periódicos
-// Executar com -prof gc para confirmar se são GC pauses
+@Measurement(iterations = 10, time = 5)   // mais tempo: eventos de cauda são raros
 ```
 
-### Armadilha de loop unrolling e overhead de harness
-
-```java
-// JMH gera um loop de medição — o overhead do loop não é zero:
-// Em benchmarks de operações de 1-2ns, o loop em si pode ser ~0.3ns
-
-// Subtrair overhead do harness:
-@Benchmark
-public void baseline() { }  // mede apenas o harness
-
-@Benchmark
-public int measure() { return myOperation(); }
-
-// Overhead real = measure() - baseline()
-// JMH faz isso automaticamente para Throughput e AverageTime
-// Para SampleTime: o overhead não é subtraído — incluir no IC
-
-// Para operações < 5ns: usar JMH com loop manual dentro do @Benchmark:
-@Benchmark
-@OperationsPerInvocation(1000)
-public void loopedOps(Blackhole bh) {
-    for (int i = 0; i < 1000; i++) {
-        bh.consume(veryFastOp(i));
-    }
-}
-// JMH divide o tempo total por 1000 (operações por invocação)
-// Reduz overhead relativo do harness para 0.03%
 ```
+Benchmark        p0.50   p0.90   p0.99  p0.999   p1.00
+serializa         4,3     6,1    45,2    280     1200   µs/op
+                                  ↑              ↑
+                        provável GC young   provável pausa maior
+```
+
+Confirme a atribuição com `-prof gc` e `-prof pauses` em vez de presumir: nem toda cauda é GC — safepoint longo, escalonamento do SO e frequência de CPU produzem assinaturas parecidas. É a mesma disciplina de percentis do [Módulo 1.1.2](modulo-1.1.2-estatistica-para-performance.md).
+
+### `perfnorm`: quando o "porquê" está no hardware
+
+```bash
+java -jar target/benchmarks.jar -prof perfnorm MeuBenchmark
+# cycles/op, instructions/op, IPC, branch-misses/op, L1-dcache-load-misses/op ...
+```
+
+Dois benchmarks com o mesmo tempo e `instructions/op` muito diferentes contam histórias diferentes: o de mais instruções e melhor IPC está limitado por trabalho; o de menos instruções e IPC pior está limitado por memória ou por branches mal previstos. É o instrumento que conecta o número ao [Módulo 1.7.2](modulo-1.7.2-hardware-awareness.md).
+
+`-prof perfc2c` (Linux) detecta contenção de cache line entre núcleos — o instrumento direto para false sharing, aprofundado no Nível 2.
+
+### `perfasm`: ler o código gerado
+
+```bash
+java -jar target/benchmarks.jar -prof perfasm MeuBenchmark.metodo
+```
+
+Requer `perf` e `hsdis` disponível para a JVM. O `perfasm` já configura as flags de diagnóstico necessárias — passar `-XX:+PrintAssembly` manualmente por cima só produz saída volumosa e ilegível.
+
+O que procurar: registradores `ymm`/`zmm` indicam vetorização; a ausência de uma instrução `call` para o método auxiliar confirma inlining; e a ausência de código para o `consume()` confirma que o compiler blackhole está ativo.
+
+### Gate de regressão em CI
+
+```bash
+java -jar target/benchmarks.jar -wi 5 -i 10 -f 3 -rf json -rff pr.json BenchmarksCriticos
+python3 compara.py --baseline baseline.json --atual pr.json \
+        --metric-time-threshold 0.10 \
+        --metric-alloc-threshold 0.02 \
+        --min-samples 3
+```
+
+Quatro decisões que separam um gate útil de uma fonte de ruído:
+
+1. **Dois limiares, não um.** Tempo tolera bem mais que alocação, porque tempo varia com a máquina e alocação não.
+2. **Limiar calibrado empiricamente.** Compare o baseline consigo mesmo várias vezes, meça a variância real do pipeline, e ponha o limiar acima dela.
+3. **Runner dedicado.** Benchmark em runner compartilhado mede os vizinhos.
+4. **Regra explícita para benchmarks novos ou removidos.** Tratar ausência como zero produz alarme a cada renomeação.
+
+> **Insight:** um gate que dispara por ruído é desligado em semanas, e aí o custo dele foi maior que o benefício. Um gate calibrado sobre alocação, com limiar apertado, dispara raramente e quase sempre com razão — é o melhor ponto de partida.
+
+### Onde o JMH não alcança
+
+Vale saber o que está fora do escopo antes de tentar: multi-thread com estado compartilhado exige `@Group`/`@GroupThreads` e continua difícil de interpretar; correção de concorrência não é assunto de benchmark, e sim do **jcstress**; e efeitos que só emergem em escala — pressão de GC ao longo de horas, fragmentação, comportamento sob carga variável — são, por definição, invisíveis a um harness de trechos curtos. Para isso, load testing ([Módulo 1.8.1](modulo-1.8.1-load-testing-basics.md)) e observação em produção.
 
 ---
 
@@ -1177,62 +1049,50 @@ public void loopedOps(Blackhole bh) {
 
 ### Básico
 
-**B1 — Identificar problemas:**
-Para cada benchmark abaixo, identifique o problema e corrija:
+**B1 — Diagnosticar.** Para cada trecho, aponte o defeito, explique o mecanismo e corrija:
 
 ```java
 // a)
 @Benchmark
-public void benchmarkA() {
-    int result = expensiveCompute(data);
-}
+public void a() { int r = calculoCaro(dados); }
 
 // b)
+@State(Scope.Benchmark)
+public class S { static final double E = 2.71828; }
 @Benchmark
-public double benchmarkB() {
-    return Math.log(2.71828);  // e ≈ Math.E
-}
+public double b() { return Math.log(S.E); }
 
 // c)
 @Fork(0)
 @Benchmark
-public int benchmarkC() {
-    return hashMap.get(key);
-}
+public int c() { return mapa.get(chave); }
+
+// d)
+@Setup(Level.Invocation)
+public void d() { lista = new ArrayList<>(originalDeUmMilhao); }
+@Benchmark
+public int e() { return lista.get(0); }
 ```
 
----
-
-**B2 — Interpretação de resultados:**
-Dado o resultado JMH abaixo, responda:
+**B2 — Interpretar.** Dada a saída:
 
 ```
-Benchmark                Mode  Cnt   Score    Error  Units
-MyService.methodA        avgt   30  142.3  ±  87.4  µs/op
-MyService.methodB        avgt   30   48.2  ±   0.9  µs/op
-MyService.methodC        avgt   30   48.9  ±   1.1  µs/op
+Benchmark          Mode  Cnt   Score    Error  Units
+Servico.metodoA    avgt   30  142,3  ±  87,4  µs/op
+Servico.metodoB    avgt   30   48,2  ±   0,9  µs/op
+Servico.metodoC    avgt   30   48,9  ±   1,1  µs/op
+Servico.metodoD    avgt   30   50,1  ±   1,4  µs/op
 ```
 
-a) Qual benchmark tem resultado não confiável? Por quê?
-b) `methodB` e `methodC` são diferentes? Justifique estatisticamente.
-c) O que você faria para tornar `methodA` confiável?
+(a) Qual resultado não sustenta conclusão, e por quê? (b) `metodoB` e `metodoC` são diferentes? (c) E `metodoB` e `metodoD`? (d) O que `Cnt = 30` informa sobre a configuração? (e) Qual o **primeiro** comando que você rodaria para investigar `metodoA` — e por que esse, e não mais iterations?
 
----
-
-**B3 — Configuração correta:**
-Escreva as anotações JMH completas para um benchmark que: mede serialização JSON de um objeto de 50 campos, testa com tamanhos de 1, 10, e 100 objetos, precisa de IC < 3%, e deve detectar tail latency (p99).
-
----
+**B3 — Configurar.** Escreva as anotações completas para um benchmark que: mede serialização JSON; varia o tamanho da entrada em 1, 10 e 100 objetos; precisa responder sobre **p99**; deve rodar com heap fixo de 2 GB e G1; e precisa reportar bytes alocados por operação. Indique também o comando de execução.
 
 ### Intermediário
 
-**I1 — Benchmark de comparação:**
-Implemente um benchmark JMH que compara `String.format()`, `StringBuilder`, e `String.concat()` para construção de uma string com 5 variáveis. Use `Mode.AverageTime` e `@Param` para variar o número de concatenações (1, 10, 100). Execute com `-prof gc` e compare `gc.alloc.rate.norm`. Explique os resultados em termos do que o JIT faz com cada abordagem.
+**I1 — Construção de String.** Implemente um benchmark comparando `String.format`, concatenação com `+` em laço, `StringBuilder` sem capacidade inicial e `StringBuilder` pré-dimensionado, com `@Param` para 5, 50 e 500 elementos. Execute com `-prof gc`. Responda: (a) como cada abordagem escala com o número de elementos, e por quê; (b) o que o `+` gera como bytecode no JDK 25, e por que o frame que aparece no profiler **não** é `StringBuilder.<init>`; (c) em qual cenário a concatenação com `+` é a melhor escolha.
 
----
-
-**I2 — Detectar e corrigir benchmark quebrado:**
-O benchmark abaixo produz resultados inconsistentes (IC > 30%). Identifique todas as causas e corrija:
+**I2 — Consertar.** O benchmark abaixo reporta `Error` acima de 30%. Liste **todas** as causas e reescreva:
 
 ```java
 @BenchmarkMode(Mode.Throughput)
@@ -1240,70 +1100,128 @@ O benchmark abaixo produz resultados inconsistentes (IC > 30%). Identifique toda
 @Measurement(iterations = 3)
 @Fork(0)
 @State(Scope.Benchmark)
-public class BrokenBenchmark {
-    List<String> items;
+public class Quebrado {
+    List<String> itens;
 
     @Setup(Level.Invocation)
     public void setup() {
-        items = new ArrayList<>();
-        for (int i = 0; i < 100_000; i++) items.add("item-" + i);
+        itens = new ArrayList<>();
+        for (int i = 0; i < 100_000; i++) itens.add("item-" + i);
     }
 
     @Benchmark
-    public void sort() {
-        Collections.sort(items);
-    }
+    public void ordena() { Collections.sort(itens); }
 }
 ```
 
----
+**I3 — Da bancada ao sistema.** Um flame graph atribui 22% do tempo de CPU a um método. O JMH mede que a nova implementação é 3,0× mais rápida que a atual, com intervalos que não se sobrepõem. (a) Calcule a redução esperada no tempo do sistema. (b) Após o deploy, o p99 caiu 4%. Liste três explicações possíveis para a divergência e, para cada uma, como você a testaria.
 
 ### Avançado
 
-**A1 — Benchmark com `SampleTime` e análise de percentis:**
-Implemente um benchmark que mede latência de `HashMap.computeIfAbsent()` com `@Threads(4)` e `Mode.SampleTime`. Analise: (a) qual é o p99 em comparação com o p50, (b) o que causa os outliers de cauda (use `-prof gc` para confirmar), (c) como reduzir o p99 mantendo o mesmo throughput.
+**A1 — Ciclo completo.** Execute o laboratório da §7 na íntegra e produza um relatório com: (a) tabela dos quatro pares com `Score`, `Error`, `gc.alloc.rate.norm` e classificação do custo (constante/linear/quadrático em `itens`); (b) para cada par, se os intervalos decidem; (c) a comparação com o flame graph do [Módulo 1.6.2](modulo-1.6.2-flame-graphs.md), com as divergências explicadas; (d) a previsão de Amdahl para o gargalo dominante; (e) a linha `Blackhole mode` observada e sua implicação.
 
----
+**A2 — Cauda.** Implemente um benchmark `SampleTime` de `HashMap.computeIfAbsent` com `@Threads(4)`, e depois com `@Threads(1)`. Analise: (a) a razão p99/p50 em cada caso; (b) o que muda entre 1 e 4 threads e por quê; (c) quanto da cauda é GC — confirmando com `-prof gc` e `-prof pauses`, não presumindo; (d) por que `AverageTime` não conseguiria mostrar nada disso.
 
-**A2 — CI benchmark pipeline:**
-Projete um pipeline completo de benchmark em CI para um serviço de serialização crítico. Inclua: (a) quais benchmarks incluir, (b) como gerar e armazenar o baseline, (c) threshold de regressão e justificativa, (d) como lidar com variação estatística legítima (CI tem menos cores que dev), (e) o que fazer quando um benchmark regride.
+**A3 — Gate de CI.** Projete o pipeline completo de detecção de regressão. Cubra: (a) quais benchmarks entram e qual o critério de seleção; (b) geração e versionamento do baseline; (c) os dois limiares e como calibrá-los empiricamente; (d) tratamento de benchmarks novos e removidos; (e) por que `gc.alloc.rate.norm` é melhor sinal que tempo num runner compartilhado; (f) o que fazer quando o gate dispara — incluindo o caso em que a regressão é aceitável.
 
----
+<details>
+<summary><strong>Gabarito comentado</strong></summary>
 
-**A3 — Análise de assembly com perfasm:**
-Configure `hsdis` e execute um benchmark com `-prof perfasm` para o método `hashSetContains`. Analise o assembly gerado: (a) o JIT usou instruções SIMD? (b) há safepoint polls no loop? (c) o método foi inlinado ou há uma `call` instrução? (d) o que o assembly revela sobre a implementação interna de `HashSet.contains()`?
+**B1.** (a) DCE: `r` não é observado; o C2 pode eliminar `calculoCaro`. Corrigir com `return calculoCaro(dados);`. (b) Constant folding: `S.E` é `static final` de tipo primitivo, portanto constante para o JIT, e `Math.log` de uma constante é dobrado em tempo de compilação. Corrigir tornando o campo de instância não-final. (c) `@Fork(0)`: o perfil de tipos de outros benchmarks contamina este, e o resultado passa a depender da ordem de execução. Corrigir com `@Fork(3)`. (d) `Level.Invocation` construindo um milhão de elementos antes de cada invocação, para medir um `get(0)` que custa nanossegundos: **você está medindo a construção da lista**, e o JMH não subtrai isso. Corrigir movendo para `Level.Trial` — e note que, neste caso, o setup é milhões de vezes mais caro que a operação, o que faz o resultado ser praticamente só o setup.
+
+**B2.** (a) `metodoA`: `Error` é 61% do `Score`. Não sustenta conclusão nenhuma. (b) `B` e `C`: os intervalos são [47,3; 49,1] e [47,8; 50,0] — **sobrepõem**, logo o experimento não decide. Cuidado com a formulação: isso não significa que sejam iguais. (c) `B` e `D`: [47,3; 49,1] e [48,7; 51,5] também sobrepõem. Um erro comum aqui é concluir que D é mais lento porque o `Score` é maior — não foi demonstrado. (d) `Cnt = 30` são as iterations de medição agregadas entre forks: consistente com `@Fork(3)` × `@Measurement(iterations = 10)`. (e) **`-prof comp`** — porque a hipótese mais provável para variância dessa magnitude é warm-up incompleto ou deoptimização dentro da janela medida, e esse profiler responde em uma execução. Aumentar iterations é a resposta errada: se a causa é recompilação, mais iterations estreitam o intervalo em torno de um valor que continua sendo média de dois regimes diferentes. Diagnosticar antes de acumular dados.
+
+**B3.**
+```java
+@BenchmarkMode(Mode.SampleTime)              // a pergunta é sobre p99
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@Warmup(iterations = 5, time = 2)
+@Measurement(iterations = 10, time = 5)      // cauda é rara: janelas maiores
+@Fork(value = 3, jvmArgs = {"-Xms2g", "-Xmx2g", "-XX:+UseG1GC"})
+@State(Scope.Benchmark)
+public class SerializacaoBenchmark {
+    @Param({"1", "10", "100"}) int objetos;
+    // @Setup(Level.Trial) monta a entrada
+    @Benchmark public String serializa() throws Exception { return MAPPER.writeValueAsString(dados); }
+}
+```
+```bash
+java -jar target/benchmarks.jar SerializacaoBenchmark -prof gc -rf json -rff r.json
+```
+O ponto avaliado é reconhecer que "p99" obriga `SampleTime` e que bytes/op vem de `-prof gc`, não de anotação.
+
+**I1.** (a) `String.format` interpreta a string de formato e faz boxing dos argumentos a cada chamada: custo alto e aproximadamente constante por invocação. Concatenação com `+` **em laço acumulativo** é quadrática em bytes copiados, porque cada iteração produz uma String nova copiando toda a anterior — é a única das quatro que degrada de forma super-linear. `StringBuilder` sem capacidade inicial é linear com realocações periódicas (cada uma copiando o buffer); pré-dimensionado é linear sem realocação. Em `gc.alloc.rate.norm` a ordem reproduz a mesma hierarquia. (b) Desde o JDK 9 ([JEP 280](https://openjdk.org/jeps/280)), `+` compila para `invokedynamic` resolvido pela `StringConcatFactory` — **não** para `new StringBuilder()`. O frame que aparece no profiler é `StringConcatHelper`/`makeConcatWithConstants`, com `Arrays.copyOf` embaixo. Procurar `StringBuilder.<init>` num flame graph do JDK 25 é caçar um frame que não existe. (c) Numa **expressão única** (`"a" + x + "b"`), o `+` é a melhor escolha: o indy gera código pelo menos tão bom quanto o `StringBuilder` manual e é mais legível. A regra do folclore ("sempre `StringBuilder`") só vale para **acúmulo em laço**.
+
+**I2.** Cinco causas independentes: (1) `@Fork(0)` — contaminação e dependência de ordem; (2) `@Warmup(iterations = 1)` — insuficiente para chegar ao regime permanente; (3) `@Measurement(iterations = 3)` — três pontos não sustentam um IC; (4) `@Setup(Level.Invocation)` construindo 100.000 elementos antes de cada invocação — **é o custo dominante da medida**, e ele não é subtraído; (5) o mais sutil: `Collections.sort` **ordena a lista no lugar**, então a partir da segunda invocação ele ordena uma lista já ordenada, que é o melhor caso do TimSort. Sem o `Level.Invocation`, o benchmark mediria "ordenar o que já está ordenado". As duas últimas causas estão em tensão direta — e é isso que torna este benchmark instrutivo: o autor original usou `Level.Invocation` **porque** precisava de dados não ordenados, e ao fazê-lo passou a medir a construção. A saída é pré-construir cópias no `Trial` e consumi-las em rodízio:
+```java
+@BenchmarkMode(Mode.AverageTime) @OutputTimeUnit(TimeUnit.MILLISECONDS)
+@Warmup(iterations = 5, time = 2) @Measurement(iterations = 10, time = 2)
+@Fork(value = 3, jvmArgs = {"-Xms2g", "-Xmx2g"}) @State(Scope.Thread)
+public class Consertado {
+    private List<String>[] copias; private int idx;
+    @Setup(Level.Trial) public void setup() {
+        List<String> base = new ArrayList<>();
+        Random rng = new Random(42);
+        for (int i = 0; i < 100_000; i++) base.add("item-" + rng.nextInt(1_000_000));
+        copias = new List[64];
+        for (int i = 0; i < copias.length; i++) copias[i] = new ArrayList<>(base);
+    }
+    @Benchmark public List<String> ordena() {
+        List<String> l = copias[idx++ & 63];
+        Collections.sort(l);
+        return l;                      // retornado: sem DCE
+    }
+}
+```
+Restrição residual, que uma boa resposta declara: a partir da segunda passada pelo rodízio as cópias já estão ordenadas. Se o alvo é o pior caso, é preciso reembaralhar — e aí o custo do embaralhamento volta ao problema original. A saída honesta é medir explicitamente "ordenar dados já ordenados" ou "ordenar dados aleatórios", declarando qual dos dois, em vez de fingir que se mede o caso médio.
+
+**I3.** (a) `Speedup = 1/(1 − 0,22 + 0,22/3,0) = 1/(0,78 + 0,0733) = 1,17×` → **~15% de redução** esperada. (b) Três explicações e seus testes: **(i) `p` estava errado** — o flame graph era de CPU e o sistema é dominado por espera off-CPU, então 22% do CPU não são 22% do tempo de resposta; testar com wall-clock e comparar on/off-CPU ([Módulo 1.6.2](modulo-1.6.2-flame-graphs.md)). **(ii) O inlining difere** — isolado na bancada o método é inlinado num callsite monomórfico; em produção o callsite é megamórfico e o ganho não se materializa; testar com `-prof perfasm` na bancada e procurar `vtable stub` no perfil de produção. **(iii) A distribuição de entradas difere** — o benchmark usou dados uniformes e produção tem skew, e o ganho de 3× só vale para parte do espaço de entrada; testar reexecutando o JMH com `@Param` cobrindo a distribuição real. Uma quarta possibilidade que vale mencionar: o gargalo se deslocou — removido este, outro passou a dominar, e 4% é o quanto o novo gargalo permitiu.
+
+**A1.** Rubrica. Uma entrega completa: reporta os quatro pares com `Score`, `Error` e `gc.alloc.rate.norm`; classifica corretamente `mapperPorChamada` como custo **constante** em `itens` (é construção, não volume), `patternPorChamada` e `logConcatenado` como **lineares**, e `concatAcumulativa` como **quadrática** — e demonstra isso com a comparação entre `itens=20` e `itens=200`, não por afirmação; identifica `logConcatenado` como primariamente de **alocação** e `mapperPorChamada`/`patternPorChamada` como primariamente de **CPU**; observa que `loggerResolvidoPorChamada` tem efeito modesto e **não** aparece em alocação, corrigindo o folclore de que `getLogger` constrói um Logger por chamada; aplica sobreposição de intervalos par a par em vez de comparar apenas os `Score`; e, na parte (c), explica as divergências contra o flame graph pelas três causas estruturais — isolamento (na bancada cada gargalo roda sozinho; no lab anterior competiam entre si), inlining diferente entre os dois contextos, e resolução (o flame graph não distingue 18% de 22%). Reportar concordância perfeita entre as duas leituras é sinal de que a comparação não foi feita de verdade.
+
+**A2.** (a) e (b) Com 1 thread a razão p99/p50 é modesta e a cauda vem de GC e de safepoints. Com 4 threads sobre um `HashMap` **compartilhado** entram dois efeitos novos: `HashMap` não é thread-safe, então o benchmark ou usa instâncias por thread (`Scope.Thread`) ou está medindo comportamento incorreto — o exercício obriga a decidir isso explicitamente. Com estado por thread, a cauda cresce por contenção de recursos do processador (caches compartilhados, largura de banda de memória) e por escalonamento, não por lock. Se o `computeIfAbsent` disparar resize, aparece um pico isolado e grande. (c) A atribuição da cauda tem que ser **confirmada**: `-prof gc` mostra se houve coleta na janela, `-prof pauses` mostra pausas fora do GC, e `-prof safepoints` distingue safepoint longo de escalonamento do SO. Presumir "cauda = GC" é o erro que o exercício testa. (d) `AverageTime` colapsa tudo num valor central: um p99 de 45 µs sobre um p50 de 4 µs move a média em fração pequena, e a informação que interessa — que uma requisição em cem custa dez vezes mais — desaparece por construção.
+
+**A3.** Rubrica. (a) Entram poucos benchmarks, cobrindo caminhos que o profiler identificou como quentes em produção; suíte grande demais torna o gate lento e ele acaba sendo pulado. (b) Baseline gerado no pipeline de `main`, versionado por commit, nas mesmas condições do PR. (c) Dois limiares, calibrados executando o baseline contra si mesmo várias vezes e medindo a variância real: tempo tolera folga bem maior que alocação. (d) Benchmark novo entra sem comparação e passa a ser baseline; removido não é regressão; renomeado precisa ser tratado como par novo/removido e não como crescimento infinito. (e) `gc.alloc.rate.norm` é **determinístico** dado o mesmo código e as mesmas entradas — não depende de frequência de clock, de vizinhos no runner nem de temperatura. Num runner compartilhado, o tempo produz falso positivo com regularidade e a alocação não. (f) Quando dispara: primeiro reproduzir localmente (metade dos disparos é ruído do runner); confirmada a regressão, decidir explicitamente entre corrigir, aceitar com justificativa registrada e baseline atualizado, ou reverter. O caminho que corrói o gate é aceitar em silêncio — em poucos meses o baseline acumula regressões aceitas e ninguém confia mais nele.
+
+</details>
 
 ---
 
 ## 13. Resumo Executivo
 
-- **Benchmarks naïve na JVM são inválidos** — DCE, constant folding, e falta de warm-up produzem números sem sentido (0ns, 1000× mais rápido que possível).
-- **JMH resolve sistematicamente todos os problemas** — geração de código, Blackhole, forks separados, warm-up controlado, IC estatístico.
-- **`@Fork(0)` invalida o benchmark** — o JIT history de benchmarks anteriores contamina a compilação; sempre usar `@Fork(≥2)`.
-- **Retornar ou usar Blackhole é obrigatório** — qualquer cálculo cujo resultado não é "observado" pode ser eliminado pelo JIT.
-- **`@State` com campos não-final previne constant folding** — campos `final` ou literais permitem que o JIT pre-calcule tudo em compile-time.
-- **IC > 10% = resultado não confiável** — aumentar `iterations` ou `fork`; verificar se GC está pausando durante medição.
-- **ICs sobrepostos = diferença não significativa** — não concluir que A > B se os intervalos se sobrepõem.
-- **`Mode.SampleTime` é o único modo que revela tail latency** — `Throughput` e `AverageTime` escondem outliers.
-- **`-prof gc` é obrigatório para otimizações de alocação** — `gc.alloc.rate.norm` (bytes/op) confirma se o fix reduziu pressão de GC.
-- **JMH em CI detecta regressões que testes unitários ignoram** — mudanças "triviais" podem ser 15× mais lentas; benchmarks com threshold automático bloqueiam merges problemáticos.
+- **Um benchmark quebrado não falha — ele mente com confiança.** DCE, constant folding, warm-up insuficiente e resolução de relógio produzem números plausíveis e errados, sem nenhuma mensagem de erro.
+- **Profiler e benchmark respondem perguntas diferentes.** O profiler tem validade externa alta e resolução baixa; o microbenchmark, o inverso. A ordem é sempre profiler → Amdahl → JMH: começar pelo JMH mede com precisão o que não importa.
+- **O `Error` do JMH é a semi-largura do IC de 99,9%** — não é desvio padrão. Acima de ~5% do `Score`, diagnostique a causa (`-prof comp`, `-prof gc`) antes de acumular iterations.
+- **Intervalos sobrepostos não provam igualdade.** Não sobrepostos ⇒ diferença significativa; sobrepostos ⇒ **o experimento não decide**. Tratar "não sei" como "são iguais" é como um gate de CI aprova regressão real.
+- **O JMH não subtrai baseline, e você também não deve.** O custo do harness não é aditivo nem independente. O método vazio serve para diagnosticar o ambiente, nunca para corrigir o resultado.
+- **O caminho de compilação é 0 → 3 → 4**, não 0 → 1 → 2 → 3 → 4: o nível 3 é C1 **com** profiling completo e é mais lento que o nível 1, que é terminal para métodos triviais. Os thresholds são escalados pela fila de compilação, então promoção não é determinística.
+- **Atingir C2 não encerra o warm-up.** Uma *uncommon trap* pode recompilar dentro da janela medida; `-prof comp` é o que distingue isso de pausa de GC.
+- **No baseline, o `Blackhole` é um intrinsic do compilador** (JMH 1.34+ em JDK 17+), com custo praticamente nulo. A linha `Blackhole mode` na saída diz qual mecanismo está ativo — material anterior a 2022 descreve só o antigo.
+- **O JMH forka por benchmark**, e múltiplos forks capturam a não-determinação da própria compilação — uma fonte de incerteza que iterations dentro de um fork não capturam.
+- **`gc.alloc.rate.norm` é o número mais confiável do JMH.** Bytes por operação é determinístico dado o mesmo código; tempo não é. Para gate de CI, é o melhor sinal disponível.
+- **O teste de proporcionalidade é o detector mais barato de DCE:** dobrar o trabalho deve dobrar o tempo. Se não dobrar, algo está sendo eliminado — e nenhum outro sintoma teria aparecido.
+- **`SampleTime` é o único modo que mostra a cauda.** `Throughput` e `AverageTime` reportam valor central e não veem regressão de p99.
+- **O número da bancada não é uma promessa sobre o sistema.** A conversão exige o `p` do profiler, e a divergência entre o previsto e o observado é informação — geralmente sobre inlining, sobre a distribuição de entradas, ou sobre o gargalo ter se deslocado.
 
 ---
 
 ## 14. Próximo Módulo
 
-Este módulo fecha o Pilar 6 — Profiling, Observabilidade & Diagnóstico. Você agora tem o kit completo: JFR para observabilidade contínua (1.6.1), flame graphs para encontrar bottlenecks (1.6.2), e JMH para medir o impacto de otimizações com precisão (1.6.3).
+Este módulo fecha o **Pilar 6**. O ciclo está completo e é encadeado, não paralelo: o [Módulo 1.6.1](modulo-1.6.1-jfr-async-profiler-intro.md) deu os instrumentos de observação — JFR como gravador contínuo do runtime, async-profiler como sonda de alta resolução; o [Módulo 1.6.2](modulo-1.6.2-flame-graphs.md) deu a linguagem em que esses dados se leem, e o critério para separar sinal de ruído; este deu o instrumento de precisão para quantificar uma mudança, junto com a disciplina estatística que impede que o número diga mais do que os dados sustentam.
 
-O **Módulo 1.7.1 — Linux e OS para JVM Engineers** abre o Pilar 7 — Hardware e OS. Você aprenderá como o sistema operacional interage com a JVM: scheduler de threads (CFS no Linux), gerenciamento de memória virtual (pages, huge pages, swap), impact de NUMA em alocações de heap, e como syscalls de I/O (epoll, io_uring) afetam o throughput de aplicações Java. Esses conceitos transformam o entendimento de por que um flame graph mostra `SocketRead` como bottleneck e o que você pode fazer no nível de OS para reduzir essa latência.
+O que os três têm em comum é a exigência de saber **de onde vem cada número** — que relógio o produziu, quantas amostras o sustentam, e o que a medição não consegue enxergar. Essa é a competência que o Nível 1 pretende instalar, e ela vale mais do que qualquer ferramenta específica.
 
----
+O **[Módulo 1.7.1 — Linux e OS para JVM Engineers](modulo-1.7.1-linux-os-para-jvm.md)** abre o Pilar 7 e desce uma camada. Até aqui, o sistema operacional apareceu como caixa-preta: `SocketRead` no flame graph, uma pausa que `-prof pauses` acusou, variância que a máquina impôs ao benchmark. Você aprenderá o que existe atrás disso — o escalonador CFS e o throttling por quota em contêiner, memória virtual e page cache, o OOM killer, e como as syscalls de I/O determinam o teto de throughput da aplicação. É o módulo que transforma "o benchmark tem variância alta" e "o flame graph mostra `SocketRead`" de observações em diagnósticos.
 
-*Fontes canônicas:*
+### Leitura adicional canônica
 
-| Fonte | Por que ler |
+| Fonte | Relevância |
 |---|---|
-| OpenJDK JMH — GitHub (jmh-samples/) | Exemplos oficiais cobrindo todas as armadilhas |
-| Aleksey Shipilëv — "JMH: The Lesser Of Many Evils" (blog.shipilev.net) | Por que benchmarks Java são difíceis, por quem criou o JMH |
-| Aleksey Shipilëv — "Nanotrusting the Nanotime" (FOSDEM 2014) | Por que medir tempo em nanosegundos é profundamente difícil |
-| Scott Oaks — *Java Performance* (O'Reilly 2020), Cap. 2 | Benchmarking methodology e JMH na prática |
-| Nitsan Wakart — "JMH Tutorial" (psy-lob-saw.blogspot.com) | Tutorial detalhado com pitfalls e casos edge |
+| [OpenJDK JMH — `jmh-samples`](https://github.com/openjdk/jmh/tree/master/jmh-samples/src/main/java/org/openjdk/jmh/samples) | **a** referência: 38 amostras comentadas, cada uma sobre uma armadilha específica. `JMHSample_08_DeadCode`, `_10_ConstantFold`, `_11_Loops`, `_34_SafeLooping` cobrem tudo da §4 |
+| [Aleksey Shipilëv — Nanotrusting the Nanotime](https://shipilev.net/blog/2014/nanotrusting-nanotime/) | por que medir tempo curto na JVM é difícil, pelo autor do JMH. É post de blog (mai/2014), tradução de uma palestra — cite assim |
+| [Aleksey Shipilëv — Java Benchmarking as easy as two timestamps (JVMLS, jul/2014)](https://shipilev.net/talks/jvmls-July2014-benchmarking.pdf) | o desenho do JMH e as decisões por trás dele |
+| [Aleksey Shipilëv — JVM Anatomy Quarks](https://shipilev.net/jvm/anatomy-quarks/) | episódios curtos sobre TLAB, concatenação de String, escape analysis — cada um é um microbenchmark bem-feito, com o raciocínio à mostra |
+| [Nitsan Wakart — JMH Resources](http://psy-lob-saw.blogspot.com/p/jmh-related-posts.html) | índice de posts sobre armadilhas de JMH e casos de borda |
+| [`compiler_globals.hpp` no source do OpenJDK](https://github.com/openjdk/jdk/blob/master/src/hotspot/share/compiler/compiler_globals.hpp) | os thresholds de tiered compilation na fonte — confira aqui antes de citar qualquer um |
+| [JEP 280 — Indify String Concatenation](https://openjdk.org/jeps/280) | por que `+` não gera `StringBuilder` desde o JDK 9 |
+| [OpenJDK jcstress](https://github.com/openjdk/jcstress) | o harness irmão, para **correção** de concorrência — o que o JMH explicitamente não faz |

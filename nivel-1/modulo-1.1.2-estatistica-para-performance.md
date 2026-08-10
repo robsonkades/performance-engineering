@@ -4,6 +4,7 @@
 > **Tempo estimado:** 2–3 horas
 > **Pilar:** 1 — Fundamentos de Performance
 > **Nível:** 1 — Foundations
+> **Baseline:** OpenJDK 25 LTS (HotSpot). Diferenças relevantes contra 21 e 17 são sinalizadas.
 
 ---
 
@@ -11,51 +12,56 @@
 
 ### Qual problema isso resolve
 
-Em 2018, uma fintech brasileira (anonimizada) monitorava a saúde do seu serviço de processamento de pagamentos com uma única métrica: **tempo médio de resposta**. O dashboard mostrava 87 ms — excelente para o SLO de "< 200 ms". A equipe estava satisfeita.
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.** Como no Módulo 1.1.1, toda a aritmética abaixo é derivável das premissas declaradas — refaça-a.
 
-Numa auditoria de reconciliação mensal, o time financeiro descobriu que aproximadamente 1,2% das transações apresentavam timeout de 30 segundos. Em 800.000 transações/dia, isso equivalia a **9.600 transações por dia em timeout** — cada uma gerando potencialmente uma reclamação, um estorno ou uma operação duplicada pelo usuário tentando de novo.
+Uma fintech monitorava a saúde do seu serviço de processamento de pagamentos com uma única métrica: **tempo médio de resposta**. O dashboard mostrava 87 ms, confortável para o SLO de "< 200 ms". A equipe estava satisfeita.
 
-O tempo médio de 87 ms estava correto. O que ele escondia: o p99.9 estava em 28.000 ms.
+Numa auditoria de reconciliação mensal, o time financeiro encontrou um padrão de cobranças duplicadas: usuários que, diante de uma tela travada, clicavam de novo. Ao instrumentar o endpoint com um histograma completo, a distribuição real apareceu:
 
 ```
-Distribuição real (descoberta após adicionar percentis ao dashboard):
-
-  p50:     62 ms    ← maioria dos usuários vê isso
+  p50:     62 ms    ← o "usuário típico"
   p90:     95 ms
   p99:    340 ms
-  p99.9: 28.000 ms  ← 0,1% dos usuários: timeout de 28s
+  p99.9: 28.000 ms  ← 0,1% das transações
   p99.99: 30.000 ms ← timeout do cliente
 
-  Média:    87 ms   ← o que o dashboard mostrava
+  Média:    87 ms   ← a única coisa que o dashboard mostrava
 ```
 
-A causa: um cache com TTL de 30 minutos. Na expiração, threads de diferentes usuários competiam para regenerar o cache — o problema clássico de *cache stampede*. O p99.9 explodiu exatamente no momento da expiração, depois voltava ao normal. A média nunca saiu de 90 ms porque 99,9% das requisições eram rápidas.
+Com 800.000 transações/dia, `0,1% = 800 transações/dia` levando 28 segundos ou mais — a maioria delas cruzando o timeout de 30 s do cliente. Cada uma é um usuário diante de uma tela travada, e um candidato a cobrança duplicada.
 
-**A métrica errada criou invisibilidade para um problema de negócio real.**
+O detalhe que fecha o argumento: **a média de 87 ms estava correta.** Ela simplesmente não era informativa. Repare que a cauda sozinha contribui `0,001 × 28.000 ms = 28 ms` — quase um terço da média —, e ainda assim o número final continua parecendo saudável. A média absorve a catástrofe e devolve tranquilidade.
+
+A causa raiz: um cache de parâmetros com TTL de 30 minutos. Na expiração, threads de usuários diferentes competiam para regenerá-lo — o problema clássico de *cache stampede*. O p99.9 explodia exatamente no instante da expiração e voltava ao normal em seguida. A Seção 8 conta a investigação.
+
+**A métrica errada não apenas deixou de detectar o problema — ela ativamente impediu que ele fosse encontrado, por parecer saudável o tempo todo.**
 
 ### Por que isso importa
 
-Escolher a estatística errada é tão prejudicial quanto não medir. As consequências:
+Escolher a estatística errada é tão prejudicial quanto não medir.
+
+**Tabela 1.1.2-1 — O custo de cada métrica inadequada**
 
 | Métrica inadequada | Problema criado |
 |---|---|
 | Média de latência no SLO | SLOs violados sem alertas; usuários na cauda invisíveis |
-| p99 calculado com `sort()` em produção | O próprio coletor de métricas se torna o gargalo |
+| p99 calculado com `sort()` em produção | O próprio coletor de métricas vira o gargalo (é o caso do Módulo 1.1.1) |
 | Máximo como métrica de SLO | Impossível de manter; qualquer anomalia isolada viola |
-| p99 de percentis agregados (média dos p99) | Número matematicamente incorreto, pode esconder incidentes |
+| Média dos p99 por janela | Matematicamente inválido — o erro é ilimitado nas **duas** direções (Seção 3) |
+| Desvio padrão de latência | Assume distribuição normal, que latência nunca é |
 
 ### Impacto real em produção
 
-- **Sistemas financeiros:** um p99.9 de 28s com 800.000 tx/dia = 800 transações/dia em timeout. Cada timeout pode gerar uma duplicidade de cobrança se o usuário tentar novamente.
-- **E-commerce:** p99 de 500ms em 10.000 req/s = 10 usuários/segundo com latência 10x acima do esperado. Taxa de abandono de carrinho correlaciona diretamente com p99 > 300ms (Google, 2017).
-- **APIs internas:** p99.9 ruim em um serviço se amplifica: com 5 serviços encadeados, cada um com 0,1% de requisições lentas, o sistema composto tem ~0,5% de requisições lentas — 5x mais do que cada parte individual.
+- **Sistemas financeiros:** com 800.000 tx/dia, um p99.9 de 28 s significa 800 transações diárias além do timeout — cada uma um candidato a duplicidade de cobrança e a um ticket de suporte.
+- **E-commerce:** p99 de 500 ms a 10.000 req/s significa 100 usuários por segundo com latência 10× acima do esperado. A conexão entre latência de cauda e abandono é bem documentada na literatura de web performance; meça a sua correlação com os seus próprios dados de conversão antes de citar números de terceiros.
+- **APIs internas:** um p99.9 ruim se amplifica ao longo da cadeia. Com 3 serviços encadeados, cada um com 1% de requisições lentas, o sistema composto tem ~3% — três vezes mais que qualquer parte isolada (Seção 6).
 
 ### Sintomas comuns
 
-- Dashboard mostra sistema "saudável" enquanto usuários reportam lentidão
-- Alertas disparam tarde — problema já afetou milhares de usuários antes de ser detectado
-- Debates sobre "o sistema está lento?" que não têm resposta porque todos olham métricas diferentes
-- Incidentes onde o "p99 está OK" mas o suporte recebe tickets de timeout
+- Dashboard mostra sistema "saudável" enquanto usuários reportam lentidão.
+- Alertas disparam tarde — o problema já afetou milhares de usuários antes de ser detectado.
+- Debates sobre "o sistema está lento?" que não têm resposta porque cada pessoa olha uma métrica diferente.
+- "O p99 está OK" enquanto o suporte recebe tickets de timeout.
 
 ---
 
@@ -63,73 +69,79 @@ Escolher a estatística errada é tão prejudicial quanto não medir. As consequ
 
 ### Latência não é um número — é uma distribuição
 
-Quando você tem 10.000 requisições processadas, você tem 10.000 valores de latência. Resumir esses 10.000 valores em um único número é uma perda de informação. O que você precisa é entender a **forma** da distribuição.
+Quando você processa 10.000 requisições, você tem 10.000 valores de latência. Resumi-los em um único número descarta informação. O que você precisa entender é a **forma** da distribuição.
 
-Três sistemas com a mesma média de 100 ms, com formas radicalmente diferentes:
+Três sistemas com médias parecidas e formas radicalmente diferentes:
+
+**Figura 1.1.2-1 — Três formas de distribuição**
 
 ```
-Sistema A — Distribuição estreita (operação simples e bem tunada)
+Sistema A — Estreita (operação simples e bem tunada)
 
   Freq │
-  ████ │         ████
-  ████ │      █████████
-  ████ │   ███████████████
-  ████ │ ███████████████████
+       │         ████
+       │      █████████
+       │   ███████████████
+       │ ███████████████████
        └──────────────────────
        0  50  100  150  200 ms
-       p50=98ms  p99=115ms
+       média=50ms  p50=50ms  p99=62ms
 
 ─────────────────────────────────────────────────────
 
-Sistema B — Distribuição bimodal (dois caminhos: cache hit e cache miss)
+Sistema B — Bimodal (dois caminhos: cache hit e cache miss)
 
   Freq │
-  ████ │  ████                    ████
-  ████ │ ██████                 ████████
-  ████ │ ██████                 ████████
-  ████ │████████              ████████████
+       │  ████                    ████
+       │ ██████                 ████████
+       │ ██████                 ████████
+       │████████              ████████████
        └──────────────────────────────────
-       0  20  50  100  300  500  800  1000 ms
-       p50=40ms  p99=850ms
+       0  20  50  100  300  500  800 ms
+       média=96ms  p50=21ms  p99=482ms
 
 ─────────────────────────────────────────────────────
 
 Sistema C — Cauda pesada (cache stampede, GC pause ocasional)
 
   Freq │
-  ████ │█████████
-  ████ │██████████████
-  ████ │████████████████
-  ████ │██████████████████                        █
+       │█████████
+       │██████████████
+       │████████████████
+       │██████████████████                        █
        └──────────────────────────────────────────
-       0    50   100                          28.000 ms
-       p50=65ms  p99=340ms  p99.9=28.000ms
+       0    60   100                          15.000 ms
+       média=90ms  p50=60ms  p99=79ms  p99.9=15.000ms
 ```
 
-Os três sistemas têm **média próxima de 100 ms**. Do ponto de vista do usuário, são experiências completamente diferentes.
+Os sistemas B e C têm média praticamente idêntica — 96 ms e 90 ms — e são experiências completamente diferentes. E o C esconde a assinatura mais reveladora de todas:
+
+> **Insight:** no Sistema C, **a média (90 ms) é maior que o p99 (79 ms)**. Isso não é um erro de cálculo: é a marca registrada de uma cauda pesada. Uma fração ínfima de amostras extremas puxa a média para cima de um percentil alto. Sempre que você vir média > p99 em um dashboard, existe uma cauda que ninguém está olhando — e ela é a história inteira. Você vai reproduzir exatamente esses três perfis no laboratório da Seção 7.
 
 ### O que cada percentil significa na prática
 
-Um **percentil pN** responde: "qual é a latência máxima que N% das requisições experimenta?"
+Um **percentil pN** responde: "qual é a latência que N% das requisições não ultrapassa?"
+
+**Tabela 1.1.2-2 — Leitura prática de cada percentil**
 
 | Percentil | Leitura prática | Contexto típico |
 |---|---|---|
 | p50 (mediana) | Metade das requisições foi mais rápida | Experiência do "usuário típico" |
 | p90 | 9 em 10 foram mais rápidas | Maioria da base de usuários |
-| p99 | 99 em 100 foram mais rápidas | Usuários que reclamam (1% em volume alto = muitos) |
-| p99.9 | 1 em 1.000 foi mais lenta | 10.000 req/s → 10 usuários/segundo afetados |
-| p99.99 | 1 em 10.000 foi mais lenta | Relevante para sistemas financeiros, saúde crítica |
+| p99 | 99 em 100 foram mais rápidas | A 10.000 req/s: 100 usuários/segundo afetados |
+| p99.9 | 1 em 1.000 foi mais lenta | A 10.000 req/s: 10 usuários/segundo afetados |
+| p99.99 | 1 em 10.000 foi mais lenta | Relevante para sistemas financeiros e saúde crítica |
 | máx | A requisição mais lenta absoluta | Altamente instável; não use em SLOs |
 
-> **Insight:** o máximo é a métrica mais instável — uma única coleta de lixo longa ou uma falha de rede temporária o eleva para valores extremos. p99.9 e p99.99 são preferidos: representam comportamento sistemático, não anomalias únicas.
+> **Insight:** o máximo é a métrica mais instável — uma única coleta de lixo longa ou uma retransmissão de TCP o eleva para valores extremos e ele nunca mais volta. p99.9 e p99.99 representam comportamento **sistemático**, não anomalias únicas. É a diferença entre "o sistema tem um problema" e "aconteceu uma coisa uma vez".
 
 ### Terminologia crítica
 
-**Histograma:** estrutura que agrupa valores em intervalos (buckets) e conta quantos valores caem em cada intervalo. Permite calcular percentis sem armazenar todos os valores individuais.
+**Histograma:** estrutura que agrupa valores em intervalos (buckets) e conta quantos valores caem em cada um. Permite calcular percentis sem armazenar os valores individuais.
 
-**HdrHistogram:** implementação específica de histograma com range dinâmico alto (High Dynamic Range), inserção O(1), memória constante e suporte a correção de coordinated omission.
+**HdrHistogram:** implementação de histograma com range dinâmico alto (*High Dynamic Range*), inserção O(1), memória constante e suporte a correção de coordinated omission.
 
-**Coordinated omission:** viés em medições onde o gerador de carga para de enviar requisições enquanto o servidor está lento, sub-representando a latência experimentada por usuários reais.
+**Coordinated omission:** viés em medições onde o gerador de carga deixa de enviar requisições enquanto o servidor está lento, sub-representando a latência de cauda e superestimando a capacidade (Módulo 1.1.1, Seção 5).
 
 **Percentile histogram:** no contexto Prometheus/Micrometer, um histograma com buckets suficientemente densos para calcular percentis com boa precisão via `histogram_quantile`.
 
@@ -139,32 +151,34 @@ Um **percentil pN** responde: "qual é a latência máxima que N% das requisiç�
 
 ### Como percentis são calculados: o algoritmo exato
 
-O método naïve para calcular o percentil pN de N valores:
+O método *nearest rank* para o percentil pN de um conjunto de N valores:
 
 ```
-1. Ordenar os N valores: [v₁, v₂, ..., vₙ] em ordem crescente
-2. O índice: índice = ceil(N × (p/100)) - 1
-3. O percentil é: valores[índice]
+1. Ordenar os N valores em ordem crescente: [v₁, v₂, ..., v_N]
+2. Índice (base 0): idx = ceil(N × p/100) - 1
+3. O percentil é: valores[idx]
 
 Exemplo: 10 medições = [12, 45, 23, 67, 89, 34, 56, 78, 90, 11]
 Ordenadas:              [11, 12, 23, 34, 45, 56, 67, 78, 89, 90]
 
-p50: índice = ceil(10 × 0.50) - 1 = 4 → valor = 45
-p90: índice = ceil(10 × 0.90) - 1 = 8 → valor = 89
-p99: índice = ceil(10 × 0.99) - 1 = 9 → valor = 90
+p50: idx = ceil(10 × 0,50) - 1 = 4 → valor = 45
+p90: idx = ceil(10 × 0,90) - 1 = 8 → valor = 89
+p99: idx = ceil(10 × 0,99) - 1 = 9 → valor = 90
 ```
 
-**Problema desta abordagem para produção:**
+Note o p99 com 10 amostras: ele é simplesmente o máximo. Percentil sem volume amostral suficiente não é percentil — é o maior valor com outro nome (Seção 5).
 
-- Requer armazenar **todos** os valores: 10.000 req/s × 3.600 s/h = 36 milhões de valores/hora por endpoint. A ~8 bytes por valor: **288 MB/hora por endpoint**.
-- Requer ordenação para consulta: O(n log n) — inviável a cada segundo.
+**Por que esta abordagem não serve para produção:**
+
+- Requer armazenar **todos** os valores. A 10.000 req/s: 36 milhões de valores por hora, por endpoint. Em uma `List<Long>`, cada elemento custa ~24 bytes (o objeto `Long` mais a referência no array) — **~860 MB por hora, por endpoint**.
+- Requer ordenação a cada consulta: O(n log n). Foi exatamente esse o gargalo do Módulo 1.1.1.
 - Não permite combinar janelas de tempo corretamente.
 
 ### HdrHistogram: o algoritmo correto
 
-O HdrHistogram (High Dynamic Range Histogram), criado por Gil Tene (Azul Systems), resolve o problema com memória constante e inserção O(1).
+O HdrHistogram, criado por Gil Tene (Azul Systems), resolve o problema com memória constante e inserção O(1).
 
-**Estrutura de dados:**
+**Estrutura de dados — duas dimensões:**
 
 ```
 Dimensão 1 (magnitude): potências de 2
@@ -174,176 +188,214 @@ Dimensão 1 (magnitude): potências de 2
   ...
   Bucket k: valores de 2^k até 2^(k+1) - 1
 
-Dimensão 2 (precisão dentro de cada magnitude): sub-buckets
-  Com 3 dígitos significativos: 1.024 sub-buckets por magnitude
-
-Custo de memória (1µs–1h, 3 dígitos): ~368 KB (constante, independente do volume)
-Custo naïve para o mesmo período: ~288 MB/hora (linear com o volume)
-Redução: 800x, com memória constante
+Dimensão 2 (precisão dentro da magnitude): sub-buckets de largura constante
+  Com 3 dígitos significativos: 2^ceil(log2(10³)) = 1.024 sub-buckets por magnitude
 ```
 
-**Mapeamento de valor para bucket (O(1)):**
+A consequência é **precisão relativa constante**: o erro é sempre uma fração fixa do valor, em qualquer ponto do range. É isso que o "HDR" significa (Seção 11).
 
 ```java
 void recordValue(long value) {
-    int bucketIndex = getBucketIndex(value);           // bit-shifting: O(1)
+    int bucketIndex    = getBucketIndex(value);                 // bit-shifting: O(1)
     int subBucketIndex = getSubBucketIndex(value, bucketIndex); // O(1)
-    counts[bucketIndex][subBucketIndex]++;              // array write: O(1)
+    counts[bucketIndex][subBucketIndex]++;                      // escrita em array: O(1)
     totalCount++;
 }
 ```
 
 ### Precisão configurável
 
-| `numberOfSignificantValueDigits` | Erro máximo relativo | Memória (1µs–1h) |
-|---|---|---|
-| 1 | ±50% | ~40 KB |
-| 2 | ±5% | ~185 KB |
-| **3** | **±0,5% (padrão)** | **~368 KB** |
-| 4 | ±0,05% | ~2,9 MB |
-| 5 | ±0,005% | ~23 MB |
+O erro relativo máximo é `10^(1-n)` para `n` dígitos significativos. A memória **não depende do volume de amostras** — depende apenas do range e da precisão, porque o número de sub-buckets por magnitude escala como `2^ceil(log2(10ⁿ))` (1.024 para 3 dígitos, 16.384 para 4).
 
-**3 dígitos significativos** é o padrão para produção. Para um SLO de p99.9 < 1.000 ms, o erro é ±5 ms — irrelevante para a decisão de engenharia.
+**Tabela 1.1.2-3 — Precisão vs. memória**
+
+| `numberOfSignificantValueDigits` | Erro relativo máximo | Memória (faixa 1–3.600.000.000) |
+|---|---|---|
+| 1 | ±10% | ordem de dezenas de KB |
+| 2 | ±1% | ordem de dezenas de KB |
+| **3** | **±0,1% (padrão)** | **~185 KB** |
+| 4 | ±0,01% | ordem de MB |
+| 5 | ±0,001% | ordem de dezenas de MB |
+
+> **Fonte primária:** HdrHistogram README (github.com/HdrHistogram/HdrHistogram) — o exemplo oficial é um histograma cobrindo 1 a 3.600.000.000 (1 ns a 1 h) com `numberOfSignificantValueDigits=3`, que garante quantização máxima de 1/1.000 de qualquer valor no range, com footprint fixo de ~185 KB. Os valores para 1, 2, 4 e 5 dígitos seguem a mesma fórmula de erro (`10^(1-n)`), mas a biblioteca não publica footprint exato para esta faixa — **meça o seu** com `Histogram.getEstimatedFootprintInBytes()` no range real antes de decidir.
+
+Comparando com o método ingênuo: ~185 KB constantes contra ~860 MB por hora e crescendo. Três dígitos significativos é o padrão de produção — para um SLO de `p99.9 < 1.000 ms`, o erro é ±1 ms, irrelevante para qualquer decisão de engenharia.
 
 ### Por que desvio padrão é inútil para latência
 
-O desvio padrão assume distribuição **normal** (gaussiana). Latência de sistemas reais nunca é normal:
+O desvio padrão pressupõe distribuição **normal**. Latência de sistemas reais nunca é normal:
 
-- É **assimétrica**: tem piso em zero, sem teto
-- É frequentemente **bimodal** (cache hit vs. miss)
-- Tem **cauda pesada**: GC pauses, lock contention, TCP retransmits
+- É **assimétrica**: tem piso em zero e nenhum teto.
+- É frequentemente **bimodal** (cache hit vs. miss).
+- Tem **cauda pesada**: GC pauses, lock contention, retransmissões de TCP.
 
 ```
-Exemplo: 100 medições — 98 em torno de 50ms, 2 em 5.000ms
+Exemplo: 100 medições — 98 em torno de 50 ms, 2 em 5.000 ms
 
-  Média:           148ms   ← distorcida pelos outliers
-  Desvio padrão:   490ms   ← maior que a maioria dos valores — inútil
-  p50:              50ms   ← descreve o caso típico corretamente
-  p99:           5.000ms   ← revela o problema real
+  Média:           149 ms   ← distorcida pelos outliers
+  Desvio padrão:   ~700 ms  ← maior que 98% dos valores — inútil
+  p50:              50 ms   ← descreve o caso típico corretamente
+  p99:           5.000 ms   ← revela o problema real
 ```
 
-**Regra:** nunca apresente desvio padrão para latência. Substitua por `[p50, p90, p99, p99.9]`.
+O intervalo "média ± 1 desvio" seria `[-551 ms, 849 ms]` — inclui tempo negativo e não contém nem o caso típico nem o caso ruim. **Regra: nunca apresente desvio padrão para latência.** Substitua por `[p50, p90, p99, p99.9]`.
 
 ### Impossibilidade matemática de combinar percentis
 
-O p99 da última hora **não é** a média dos p99 minuto a minuto. Isso é um erro matemático fundamental.
+O p99 da última hora **não é** a média dos p99 minuto a minuto. Não é uma aproximação grosseira: é um número sem relação definida com a resposta correta. O erro não tem sinal nem limite.
+
+**Contra-exemplo 1 — a média dos p99 superestima em 250×**
 
 ```
-Prova por contra-exemplo:
-  59 minutos: 3.000 req/min com p99 = 80ms (1 req/min acima de 80ms)
-   1 minuto:  3.000 req/min com p99 = 5.000ms (incidente)
+Janela A (1.000 req):  995 a 10 ms  +   5 a 5.000 ms
+   idx = ceil(1000 × 0,99) - 1 = 989 → posição 990 → cai na parte rápida
+   p99_A = 10 ms
 
-  "Média dos p99": (59 × 80 + 5.000) / 60 = 162ms
+Janela B (1.000 req):  985 a 10 ms  +  15 a 5.000 ms
+   idx = 989 → posição 990 → cai na parte lenta
+   p99_B = 5.000 ms
 
-  p99 real (180.000 amostras combinadas):
-    → 180.000 × 0.99 = 178.200 amostras devem estar abaixo do p99
-    → 59 × 3.000 = 177.000 amostras normais (quase todos abaixo de 80ms)
-    → 3.000 amostras do incidente (a maioria acima de qualquer valor normal)
-    → As últimas 1.200 posições incluem amostras do incidente
-    → p99 real ≈ 1.000–2.000ms (não 162ms!)
+   "Média dos p99" = (10 + 5.000) / 2 = 2.505 ms
 
-A "média dos p99" de 162ms pode estar errada na direção que mais importa.
+Combinado (2.000 req): 1.980 a 10 ms + 20 a 5.000 ms
+   idx = ceil(2000 × 0,99) - 1 = 1.979 → posição 1.980 → parte rápida
+   p99 REAL = 10 ms
 ```
 
-**Regra:** percentis só podem ser combinados via soma de histogramas originais.
+**Contra-exemplo 2 — a média dos p99 subestima em 54×**
+
+```
+59 janelas de 1.000 req:  991 a 10 ms + 9 a 5.000 ms  →  p99 = 10 ms cada
+ 1 janela de 1.000 req:   todas a 5.000 ms (incidente) →  p99 = 5.000 ms
+
+   "Média dos p99" = (59 × 10 + 5.000) / 60 = 93,2 ms
+
+Combinado (60.000 req): 58.469 rápidas + 1.531 lentas
+   idx = ceil(60000 × 0,99) - 1 = 59.399 → posição 59.400 > 58.469 → parte lenta
+   p99 REAL = 5.000 ms
+```
+
+Os dois casos usam a mesma fórmula, os mesmos dois valores de latência, e erram em direções opostas por duas ordens de grandeza. Não existe fator de correção: a operação simplesmente não está definida.
+
+**Regra:** percentis só podem ser combinados somando os **histogramas originais** (`Histogram.add()`), e extraindo o percentil do resultado. Aritmética sobre percentis prontos é sempre inválida — inclusive médias ponderadas por volume.
 
 ---
 
 ## 4. Funcionamento na JVM
 
-### Como o JFR rastreia latência internamente
+### Como o JFR registra durações
 
-O Java Flight Recorder usa timestamps de alta resolução (`System.nanoTime()` internamente via `os::elapsed_counter()`) para marcar o início e fim de cada evento. A diferença é a duração registrada.
+O Java Flight Recorder marca início e fim de cada evento com um contador monotônico de alta resolução do sistema operacional, e registra a diferença como `duration`.
 
-Para eventos de alta frequência (como `jdk.ObjectAllocation`), o JFR usa **amostragem** — não grava todos os eventos, mas uma fração configurável — para manter o overhead abaixo de 2%. Isso significa que percentis calculados de eventos JFR amostrados têm incerteza adicional para percentis altos.
+Para eventos de altíssima frequência — alocação sendo o exemplo canônico — o JFR usa **amostragem com throttling**, não registro exaustivo, para manter o overhead na casa de 1–2%. A consequência estatística importa: percentis calculados sobre eventos amostrados carregam incerteza adicional, e essa incerteza cresce justamente nos percentis altos, onde há menos amostras.
 
-### Como o JMH usa HdrHistogram
+> **Específico de versão (JDK 16+):** o evento `jdk.ObjectAllocationSample` foi introduzido no JDK 16 (JDK-8257602) junto com o mecanismo de *event throttling*, e é o evento de alocação habilitado por default. Os antigos `jdk.ObjectAllocationInNewTLAB` e `jdk.ObjectAllocationOutsideTLAB` continuam existindo, mas estão **desabilitados por default** — pedi-los em uma gravação `profile` sem habilitá-los explicitamente retorna vazio.
 
-O JMH usa HdrHistogram internamente para coletar e reportar estatísticas de latência. Quando você especifica `@BenchmarkMode(Mode.SampleTime)`, o JMH:
+```bash
+# Amostragem de alocação (habilitada por default)
+jfr print --events jdk.ObjectAllocationSample recording.jfr | head -40
 
-1. Grava cada invocação individual em um HdrHistogram
-2. Reporta p50, p90, p95, p99, p99.9, p99.99 ao final
-3. Aplica correção de JIT warmup descartando as iterações de `@Warmup`
+# Os eventos detalhados exigem habilitação explícita e custam mais
+jfr configure --input "$JAVA_HOME/lib/jfr/profile.jfc" --output alloc.jfc \
+    jdk.ObjectAllocationInNewTLAB#enabled=true
+```
+
+### Como o JMH mede distribuições de latência
+
+Com `@BenchmarkMode(Mode.SampleTime)`, o JMH cronometra invocações individuais e reporta a distribuição — p50, p90, p95, p99, p99.9, p99.99 — ao final, descartando as iterações de `@Warmup`.
+
+O detalhe de implementação importa quando você for interpretar o resultado: **o JMH não usa HdrHistogram.** Ele mantém uma estrutura própria, `SampleBuffer`, e a decisão de não adotar o HdrHistogram foi explícita do projeto — introduzi-lo apenas para serialização amarraria a evolução de uma estrutura que fica no caminho crítico da medição. O JMH apenas **emite** os dados brutos em um formato compatível com o do HdrHistogram (via `JSONResultFormat`), para que ferramentas externas os consumam.
+
+A implicação prática: o `SampleBuffer` **auto-ajusta a frequência de amostragem**. Para métodos muito rápidos, o JMH não cronometra toda invocação — subamostra, para que o custo do `nanoTime()` não domine a medição. Percentis extremos (p99.99) vindos do `SampleTime` devem ser lidos com essa reserva.
 
 ```java
-@BenchmarkMode(Mode.SampleTime)          // mede latência de cada chamada
+@BenchmarkMode(Mode.SampleTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
 @Warmup(iterations = 5, time = 2)
-@Measurement(iterations = 10, time = 5)  // 5s × throughput = N amostras
+@Measurement(iterations = 10, time = 5)
 public void myBenchmark(Blackhole bh) {
     bh.consume(computeSomething());
 }
-// JMH reporta automaticamente: p50, p90, p99, p99.9, p99.99
+// JMH reporta p50, p90, p99, p99.9, p99.99
 ```
 
-### GC como causa direta de cauda pesada
+### GC como fonte de cauda pesada
 
-O GC é a principal fonte de cauda pesada em aplicações JVM. O mecanismo:
+O GC é a principal fonte de cauda pesada em aplicações JVM. O mecanismo, quando há pausa:
 
 ```
-Timeline de uma requisição afetada por GC pause:
+Timeline de uma requisição atingida por uma pausa:
 
   t=0:    requisição chega → thread começa a processar
-  t=5ms:  GC stop-the-world é necessário → TODAS as threads pausam
-  t=15ms: GC termina (pausa de 10ms) → thread retoma
+  t=5ms:  pausa stop-the-world → TODAS as threads param
+  t=15ms: pausa termina → thread retoma
   t=20ms: processamento completo
 
-  Latência registrada: 20ms (mas trabalho real: 10ms)
-  Os 10ms extras são contribuição do GC — invisível sem GC log correlacionado
+  Latência registrada: 20 ms (trabalho real: 10 ms)
+  Os 10 ms extras pertencem ao GC — invisíveis sem correlacionar com o GC log
 ```
 
-Perfis típicos de cauda causados por GC:
+Mas no baseline 25 essa não é mais a única história, nem a principal para os coletores modernos:
 
-| Coletor | Padrão de cauda |
-|---|---|
-| G1GC | Picos periódicos de 50–200ms durante evacuação de região |
-| Parallel GC | Picos de 200ms–2s em Full GC, previsíveis |
-| ZGC | Picos de < 10ms (JDK 21), mas picos de 100ms+ em heap pressure extrema |
+**Tabela 1.1.2-4 — Assinatura de cauda por coletor (JDK 25)**
 
-**Como identificar:** correlacione os timestamps dos percentis altos no APM com os timestamps das pausas no GC log. Se os picos de p99.9 coincidem com pausas de GC, o GC é o gargalo — não a lógica de aplicação.
+| Coletor | Status no JDK 25 | Como a cauda aparece |
+|---|---|---|
+| **Serial** | Disponível; default só em ergonomia de máquina pequena | Full GC stop-the-world; pausa proporcional ao heap vivo |
+| **Parallel** | Disponível, orientado a throughput | Pausas de young de dezenas de ms; Full GC de centenas de ms a segundos, proporcional ao heap |
+| **G1** | **Default** desde o JDK 9 | Alvo de pausa configurável (`-XX:MaxGCPauseMillis`, default **200 ms**); picos em evacuação e em alocação de *humongous objects* |
+| **ZGC** | **Generacional por definição** — JEP 439 (21), default via JEP 474 (23), modo não-generacional **removido** pela JEP 490 (24) | Pausas **sub-milissegundo**, independentes do tamanho do heap. A cauda migra para *allocation stalls* e para a CPU consumida pelas threads concorrentes |
+| **Shenandoah** | Generacional **product** no JDK 25 (JEP 521); experimental no 24 (JEP 404) | Pausas de baixo milissegundo, independentes do heap; mesma dinâmica de stalls do ZGC |
 
-### TLAB esgotamento como spike de latência
+> **Específico de versão (JDK 25):** duas afirmações muito repetidas em material de 2021–2023 estão obsoletas no baseline. **"ZGC não é generacional"** — o modo não-generacional foi *removido* no JDK 24 (JEP 490); no 25, ZGC é generacional por definição, e não há flag para voltar atrás. **"Shenandoah é single-gen"** — o modo generacional virou *product* no JDK 25 (JEP 521), após ser experimental no 24 (JEP 404). Qualquer comparativo de coletores herdado de antes do JDK 23 precisa ser refeito.
 
-Quando o TLAB (Thread-Local Allocation Buffer) de uma thread se esgota, a JVM precisa alocar um novo TLAB. Esse processo pode envolver sincronização com o GC e resulta em um pico de latência de 1–5ms para a thread afetada.
+> **Insight:** com ZGC e Shenandoah, procurar a cauda em "pausas de GC" é procurar no lugar errado. As pausas são sub-milissegundo por construção — o que machuca o p99.9 é (a) *allocation stall*, quando a taxa de alocação supera a de coleta e a thread da aplicação é bloqueada até haver memória, e (b) a CPU que as threads concorrentes de GC tiram da aplicação. São dois fenômenos diferentes, com dois remédios diferentes, e nenhum dos dois aparece como "pause time" no dashboard. Os Módulos 1.3.1 e 2.3.3 tratam disso.
 
-Em sistemas com alta taxa de alocação, esse fenômeno aparece no histograma como uma "sombra" no p99–p99.9: o piso do TLAB é atingido periodicamente por threads diferentes, criando uma faixa de latências elevadas que não corresponde a nenhuma lentidão na lógica de aplicação.
+**Como confirmar que o GC é o responsável:** correlacione os *timestamps* dos percentis altos no APM com os das pausas e ciclos no GC log. Se os picos de p99.9 coincidem, o GC é o gargalo — não a lógica de aplicação. Se não coincidem, você acabou de eliminar uma hipótese inteira em cinco minutos.
+
+### TLAB: onde o custo realmente está
+
+Cada thread aloca em um Thread-Local Allocation Buffer (TLAB) — uma fatia privada do Eden. No caminho rápido, alocar é incrementar um ponteiro, sem sincronização.
+
+Quando o TLAB acaba, a thread pede outro. É comum atribuir picos de latência a esse *refill*, e isso está errado por ordens de grandeza: obter um novo TLAB é uma operação de sub-microssegundo — tipicamente um CAS sobre o ponteiro de alocação compartilhado do Eden.
+
+O que produz um pico de milissegundos é o passo **seguinte**, quando o caminho lento não consegue satisfazer o pedido:
+
+- não há espaço no Eden → dispara uma coleta, e a thread espera por ela;
+- o objeto é grande demais para um TLAB → alocação direta em região compartilhada (no G1, um *humongous object*, com custo próprio).
+
+A distinção é operacional: se você vê picos no p99 correlacionados com alta taxa de alocação, o alvo da investigação é a **taxa de alocação** e o dimensionamento do young gen — não o tamanho do TLAB.
+
+### Safepoints e time-to-safepoint
+
+Quando um safepoint global é necessário, **todas** as threads precisam chegar a um ponto seguro antes que a operação comece. O tempo que a thread mais lenta leva para chegar lá é o **time to safepoint**, e ele se soma a qualquer requisição em voo.
 
 ```bash
-# Detectar via JFR
-jfr print --events jdk.OldObjectSample,jdk.ObjectAllocationInNewTLAB \
-    recording.jfr | head -40
-```
-
-### Safepoint polling e latência
-
-A JVM insere pontos de verificação de safepoint em locais específicos do código. Quando um safepoint global é necessário (ex.: para GC), **todas** as threads precisam atingir um safepoint antes de prosseguir. O tempo que uma thread leva para atingir o safepoint mais próximo é o **time to safepoint** — e adiciona latência a qualquer requisição em voo no momento.
-
-```bash
-# Monitorar time to safepoint
+# Time to safepoint via unified logging
 -Xlog:safepoint*:file=safepoint.log:time,uptime
 
-# JFR
+# Via JFR
 jfr print --events jdk.SafepointBegin,jdk.SafepointEnd recording.jfr
 ```
 
-Um time to safepoint alto (> 10ms) é evidência de loops sem pontos de safepoint ou de contagem de ciclos muito longos — frequentemente detectado como "latência inexplicável" que coincide com pausas de GC.
+Um time-to-safepoint alto é evidência de loops longos sem *poll* de safepoint — o mesmo mecanismo que produz o safepoint bias do Módulo 1.1.1, Seção 11. Ele aparece no histograma como latência que coincide com pausas de GC mas **não é** tempo de GC: é o tempo esperando as threads chegarem. O Módulo 2.2.3 aprofunda.
 
 ---
 
 ## 5. Ferramentas e Instrumentação
 
-### Ferramentas para coletar e visualizar distribuições de latência
+**Tabela 1.1.2-5 — Coleta e visualização de distribuições**
 
 | Ferramenta | O que revela | Como usar | Overhead |
 |---|---|---|---|
-| **JFR + JMC** | Distribuição de GC pauses, I/O, lock contention | `jcmd <PID> JFR.start duration=300s settings=profile` → abrir no JMC | < 2% |
+| **JFR + JMC** | Distribuição de pausas de GC, I/O, contenção | `jcmd <PID> JFR.start duration=300s settings=profile` → abrir no JMC | ~2% |
 | **JMH (SampleTime)** | Distribuição de latência de métodos em benchmark | `@BenchmarkMode(Mode.SampleTime)` | N/A (ferramenta de teste) |
-| **HdrHistogram** | Distribuição de latência de aplicação em produção | `histogram.recordValue(latencyMs)` | O(1) por operação |
-| **Micrometer + Prometheus** | Histogramas de latência em produção, consultáveis | `percentileHistogram(true)` no registro | < 1% |
-| **async-profiler** | Distribuição de CPU time e wall-clock por método | `./asprof -e wall -d 30 -f profile.html <PID>` | 1–5% |
-| **HistogramLogAnalyzer** | Visualização de arquivos de histograma HdrHistogram | `java -jar HistogramLogAnalyzer.jar -i file.log` | N/A |
+| **HdrHistogram** | Distribuição de latência de aplicação em produção | `histogram.recordValue(latencia)` | O(1) por operação |
+| **Micrometer + Prometheus** | Histogramas de latência consultáveis | `percentileHistogram(true)` no registro | < 1% |
+| **async-profiler** | Distribuição de CPU e wall-clock por método | `./asprof -e wall -d 30 -f profile.html <PID>` | 1–5% |
+| **HistogramLogAnalyzer** | Visualização de logs de histograma do HdrHistogram | `java -jar HistogramLogAnalyzer.jar -i file.log` | N/A |
 
-### JMC: lendo distribuições de GC pause
+### JMC: lendo distribuições de pausa
 
 ```bash
 jcmd $(pgrep -f MeuServico) JFR.start \
@@ -352,12 +404,7 @@ jcmd $(pgrep -f MeuServico) JFR.start \
     filename=/tmp/latency-analysis.jfr
 ```
 
-No JMC, navegue: `GC → Pause Durations`. Você verá:
-- Eixo X: duração da pausa em ms
-- Eixo Y: frequência
-- Marcadores de percentil: p50, p95, p99
-
-Quando a distribuição tem **cauda pesada** (barra isolada em valores altos), indica GC pathology — Humongous Object allocation no G1, ou evacuação forçada por heap pressure. Uma distribuição estreita com pico único é saudável.
+No JMC, navegue até `GC → Pause Durations`: eixo X é a duração da pausa, eixo Y a frequência, com marcadores de percentil. Uma distribuição estreita com pico único é saudável. Uma barra isolada em valores altos indica patologia — alocação de humongous objects no G1, ou evacuação forçada por pressão de heap.
 
 ### Expondo percentis via Micrometer / Prometheus
 
@@ -366,7 +413,7 @@ Quando a distribuição tem **cauda pesada** (barra isolada em valores altos), i
 public class MetricsConfig {
 
     @Bean
-    MeterRegistryCustomizer<MeterRegistry> metricsCommonTags() {
+    MeterRegistryCustomizer<MeterRegistry> latencyDistributionCustomizer() {
         return registry -> registry.config()
             .meterFilter(new MeterFilter() {
                 @Override
@@ -394,7 +441,7 @@ public class MetricsConfig {
 }
 ```
 
-Consulta Prometheus/Grafana para p99:
+Consulta para o p99:
 
 ```promql
 histogram_quantile(
@@ -406,23 +453,13 @@ histogram_quantile(
 )
 ```
 
-> **Armadilha:** `histogram_quantile` interpola linearmente entre buckets. A precisão depende da densidade de buckets no range de interesse. Com `percentileHistogram(true)` bem configurado, o erro é < 1% para valores dentro do range.
+> **Armadilha:** `histogram_quantile` interpola **linearmente dentro do bucket** em que o percentil cai. O erro máximo é, portanto, a **largura desse bucket** — e ele não tem nada a ver com a precisão do seu código. Com `percentileHistogram(true)` e um range bem declarado, os buckets são densos o suficiente para manter o erro abaixo de 1%. Com os buckets default, não (Seção 9, anti-pattern 4).
 
-### Lendo histogramas com HistogramLogAnalyzer
+### Quantas amostras são necessárias?
 
-```bash
-# No código da aplicação — gravar histogramas periodicamente:
-try (HistogramLogWriter writer = new HistogramLogWriter(outputStream)) {
-    writer.outputIntervalHistogram(histogram);
-}
+**Tabela 1.1.2-6 — Volume amostral mínimo por percentil**
 
-# Analisar com HistogramLogAnalyzer:
-java -jar HistogramLogAnalyzer.jar -i histograms.log
-```
-
-### Quantas amostras são necessárias para cada percentil?
-
-| Percentil | Amostras mínimas (1 obs. na cauda) | Recomendado para confiança |
+| Percentil | Amostras para 1 observação na cauda | Recomendado para confiança |
 |---|---|---|
 | p50 | 2 | 30+ |
 | p90 | 10 | 100+ |
@@ -430,7 +467,7 @@ java -jar HistogramLogAnalyzer.jar -i histograms.log
 | p99.9 | 1.000 | 10.000+ |
 | p99.99 | 10.000 | 100.000+ |
 
-**Implicação:** 500 req/s × 10 segundos = 5.000 amostras — suficiente para p99, insuficiente para p99.9. Para p99.9 confiável, meça por ≥ 20 segundos.
+**Implicação:** 500 req/s × 10 s = 5.000 amostras — suficiente para p99, insuficiente para p99.9. Para um p99.9 confiável nessa taxa, meça por pelo menos 20 segundos. E é por isso que o p99 de uma janela com 200 requisições (Seção 9, anti-pattern 3) não significa nada.
 
 ---
 
@@ -438,91 +475,92 @@ java -jar HistogramLogAnalyzer.jar -i histograms.log
 
 ### Qual percentil usar no SLO?
 
+**Tabela 1.1.2-7 — Percentil por tipo de sistema**
+
 | Tipo de sistema | Percentil recomendado | Raciocínio |
 |---|---|---|
-| API de e-commerce / UX direta | p99 | 1% dos usuários = reclamações visíveis em alto volume |
-| Pagamentos / transações financeiras | p99.9 | Timeouts financeiros têm custo alto (estornos, duplicações) |
+| API de e-commerce / UX direta | p99 | 1% dos usuários gera reclamações visíveis em alto volume |
+| Pagamentos / transações financeiras | p99.9 | Timeouts têm custo alto (estornos, duplicações) |
 | Sistemas de saúde críticos | p99.99 | Erros raros têm consequências graves |
 | Serviços batch / background | p90 ou throughput | Latência extrema é menos crítica que throughput sustentado |
-| Service-to-service interno | p99 (inter-service) | Erros internos se propagam |
+| Service-to-service interno | p99.9 | Erros internos se propagam e se amplificam (abaixo) |
 
-### Amplificação de p99 em serviços encadeados
+### Amplificação em serviços encadeados
 
-Em sistemas com múltiplos serviços encadeados (A → B → C), a probabilidade de pelo menos um ser lento para uma requisição é:
+Com serviços em série (A → B → C), a probabilidade de **pelo menos um** ser lento para uma dada requisição é:
 
 ```
-P(pelo menos um lento) = 1 - (1-p_A) × (1-p_B) × (1-p_C)
+P(ao menos um lento) = 1 - (1-p_A) × (1-p_B) × (1-p_C)
 
-Com 3 serviços, cada um com 1% de requisições lentas (p99):
-P = 1 - (0.99)³ = 1 - 0.970 ≈ 3%
+Com 3 serviços, cada um com 1% de requisições lentas:
+P = 1 - (0,99)³ = 1 - 0,9703 ≈ 3%
 
-O sistema composto viola o SLO de latência 3x mais que cada parte individual.
+O sistema composto é lento em ~3% das requisições — o triplo de cada parte.
 ```
 
-**Implicação:** SLOs de serviços internos devem ser mais restritivos que o SLO externo. Se o SLO externo é p99 < 200ms com 3 serviços em série, cada um precisa ter p99.7 < X ms para que o sistema composto atinja p99 < 200ms.
+**Implicação:** SLOs internos precisam ser mais restritivos que o externo. Para que um sistema de 3 serviços em série atinja p99, cada serviço precisa de `1 - (1-x)³ = 0,01`, ou seja, `x ≈ 0,33%` — um SLO de **p99.67** em cada um.
 
-### Agregando percentis corretamente com HdrHistogram
+### Agregando percentis corretamente
 
 ```java
-// ❌ ERRADO: aritmética sobre percentis
+// ❌ ERRADO: aritmética sobre percentis (Seção 3)
 double p99_hora = (p99_min1 + p99_min2 + ... + p99_min60) / 60;
 
-// ✅ CORRETO: somar histogramas, depois extrair percentil
-Histogram hourlyHistogram = new Histogram(
-    TimeUnit.SECONDS.toMicros(60), 3
-);
-for (Histogram minuteHistogram : lastSixtyMinutes) {
-    hourlyHistogram.add(minuteHistogram);
+// ✅ CORRETO: somar histogramas, depois extrair o percentil
+Histogram hourly = new Histogram(TimeUnit.SECONDS.toMicros(60), 3);
+for (Histogram minuto : ultimosSessentaMinutos) {
+    hourly.add(minuto);   // exige ranges compatíveis
 }
-double p99 = hourlyHistogram.getValueAtPercentile(99.0);
+double p99 = hourly.getValueAtPercentile(99.0);
 ```
 
-### Configurando o HdrHistogram corretamente
+O mesmo vale no espaço: o p99 de uma frota **não** é a média do p99 de cada instância. Some os histogramas das instâncias. O exercício A2 demonstra por quê.
+
+### Configurando o HdrHistogram
 
 ```java
-// Para serviço HTTP típico:
+// Serviço HTTP típico (unidade: microssegundos)
 Histogram histogram = new Histogram(
-    1,                                    // 1 microsegundo mínimo
-    TimeUnit.SECONDS.toMicros(30),        // 30s máximo (timeout do cliente)
-    3                                     // 3 dígitos significativos
+    1,                              // lowestDiscernibleValue: 1 µs
+    TimeUnit.SECONDS.toMicros(30),  // highestTrackableValue: o timeout do cliente
+    3                               // 3 dígitos significativos → ±0,1%
 );
 
-// Para sistema de baixíssima latência (HFT, telemetria):
-Histogram histogram = new Histogram(
-    100,                                  // 100 microssegundos mínimo
-    TimeUnit.MILLISECONDS.toMicros(500),  // 500ms máximo
+// Sistema de baixíssima latência (HFT, telemetria)
+Histogram lowLatency = new Histogram(
+    100,                                  // 100 µs — abaixo disso não interessa distinguir
+    TimeUnit.MILLISECONDS.toMicros(500),  // 500 ms
     3
 );
 ```
 
+A regra para `highestTrackableValue` é o **timeout do cliente**, não a latência esperada — porque é a cauda que você precisa enxergar, e ela vive perto do timeout. Para registro concorrente a partir de várias threads, use `ConcurrentHistogram` (foi a correção aplicada no laboratório do Módulo 1.1.1).
+
 ### Correção de coordinated omission
 
-O mecanismo exato:
-
 ```
-Cenário: 1 req/s, servidor demora 5s em t=3
+Cenário: 1 requisição por segundo; o servidor trava por 5 s em t=3
 
-Sem correção: histograma = [50ms, 48ms, 5.000ms, 52ms]
-  (4 amostras — as que foram enviadas)
+Sem correção: [50ms, 48ms, 5.000ms, 52ms]
+  4 amostras — apenas as que foram efetivamente enviadas
 
-Com correção: histograma = [50ms, 48ms, 5.000ms, 4.000ms, 3.000ms, 2.000ms, 1.000ms, 52ms]
-  (8 amostras — as enviadas + entradas sintéticas para os intervalos perdidos)
+Com correção: [50ms, 48ms, 5.000ms, 4.000ms, 3.000ms, 2.000ms, 1.000ms, 52ms]
+  8 amostras — as enviadas + entradas sintéticas para os intervalos perdidos
 ```
 
 ```java
-Histogram histogram = new Histogram(
-    TimeUnit.SECONDS.toMicros(60), 3
-);
-long expectedIntervalMs = 1; // 1 req/ms = 1.000 req/s
+long expectedIntervalMs = 1;  // 1.000 req/s → uma requisição a cada 1 ms
 
 // Em vez de:
-histogram.recordValue(measuredLatencyMs);
+histogram.recordValue(latenciaMedida);
 
-// Use (HdrHistogram insere entradas sintéticas automaticamente):
-histogram.recordValueWithExpectedInterval(measuredLatencyMs, expectedIntervalMs);
+// Use (o HdrHistogram insere as entradas sintéticas):
+histogram.recordValueWithExpectedInterval(latenciaMedida, expectedIntervalMs);
 ```
 
-### Configurando alertas baseados em percentis
+> **Armadilha:** `expectedInterval` precisa refletir a taxa de chegada **pretendida** no momento da medição, não a observada — a observada já está contaminada pela omissão. Em sistemas com carga variável, um intervalo fixo distorce o resultado nos dois sentidos (exercício A3).
+
+### Alertas baseados em percentis
 
 ```yaml
 groups:
@@ -551,41 +589,39 @@ groups:
           severity: critical
 ```
 
+Note o `sum(...) by (le)` **antes** do `histogram_quantile`: essa é a forma correta de agregar entre instâncias — somam-se os buckets, e só então se extrai o percentil. É a Seção 3 aplicada em PromQL.
+
 ---
 
 ## 7. Hands-on / Laboratório
 
 ### Objetivo
 
-Observar na prática como histogramas de latência se comportam sob diferentes condições, comparar medição com e sem correção de coordinated omission, e implementar um coletor de métricas correto com HdrHistogram.
+Reproduzir os três perfis de distribuição da Figura 1.1.2-1, observar que médias parecidas escondem caudas radicalmente diferentes, e medir o efeito da correção de coordinated omission.
 
 ### Ambiente
 
 ```
-JDK:   OpenJDK 21.x
-Build: Maven 3.8+
-Tempo: 60–90 minutos
+JDK:      OpenJDK 25 (Temurin 25 ou equivalente)
+Build:    Maven 3.9+
+CPU:      2 núcleos são suficientes (o lab é single-thread)
+RAM:      mínimo 2 GB disponíveis
+Tempo:    < 1 min de execução + 60–90 min de análise
 ```
 
-### Setup — estendendo o projeto do módulo 1.1.1
+Reaproveite o projeto e o `Dockerfile` do laboratório 1.1.1 — a dependência `HdrHistogram` já está no `pom.xml` de lá. Se estiver começando por aqui, copie o `pom.xml` do Módulo 1.1.1, Listing 1.1.1-2.
 
 ```bash
 cd lab-1.1.1
+docker build -t lab-1.1.2 .
+docker run --rm --cpus=2 --entrypoint java lab-1.1.2 -cp target/benchmarks.jar lab.LatencySimulator
 ```
 
-Adicionar ao `pom.xml`:
+### Parte 1 — Três formas, duas médias iguais
 
-```xml
-<dependency>
-    <groupId>org.hdrhistogram</groupId>
-    <artifactId>HdrHistogram</artifactId>
-    <version>2.2.2</version>
-</dependency>
-```
+Antes do código correto, o coletor que **não** se deve usar — o mesmo padrão do incidente do Módulo 1.1.1:
 
-### Parte 1 — Comparando distribuições diferentes
-
-**Código problemático (versão ingênua com ArrayList + sort):**
+**Listing 1.1.2-1 — `src/main/java/lab/NaiveMetricsCollector.java`**
 
 ```java
 package lab;
@@ -597,107 +633,146 @@ public class NaiveMetricsCollector {
     private final ArrayList<Long> samples = new ArrayList<>();
 
     public synchronized void record(long valueMs) {
-        samples.add(valueMs);
+        samples.add(valueMs);           // memória cresce sem limite
     }
 
-    // O(n log n) — se chamado em cada requisição, vira gargalo
+    // O(n log n) e sob o mesmo lock do record(): se chamado por requisição, vira gargalo
     public synchronized double getP99() {
         if (samples.isEmpty()) return 0;
         ArrayList<Long> sorted = new ArrayList<>(samples);
         Collections.sort(sorted);
-        return sorted.get((int)(sorted.size() * 0.99));
+        int idx = Math.max(0, (int) Math.ceil(sorted.size() * 0.99) - 1);
+        return sorted.get(idx);
     }
 }
 ```
 
-**Código correto (HdrHistogram):**
+**Listing 1.1.2-2 — `src/main/java/lab/LatencySimulator.java`**
 
 ```java
 package lab;
 
 import org.HdrHistogram.Histogram;
+
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Três perfis de latência com o MESMO gerador determinístico (seed fixo),
+ * de modo que a execução é reproduzível entre máquinas e JDKs.
+ */
 public class LatencySimulator {
 
-    private static final java.util.Random rng = new java.util.Random(42);
+    private static final Random rng = new Random(42);
 
+    /** A: distribuição estreita — N(50, 5). */
     public static long perfilA() {
-        return Math.max(1, (long)(50 + rng.nextGaussian() * 5));
+        return Math.max(1, (long) (50 + rng.nextGaussian() * 5));
     }
 
+    /** B: bimodal — 80% cache hit N(20, 3), 20% cache miss N(400, 50). */
     public static long perfilB() {
         if (rng.nextDouble() < 0.80) {
-            return Math.max(1, (long)(20 + rng.nextGaussian() * 3));
-        } else {
-            return Math.max(1, (long)(400 + rng.nextGaussian() * 50));
+            return Math.max(1, (long) (20 + rng.nextGaussian() * 3));
         }
+        return Math.max(1, (long) (400 + rng.nextGaussian() * 50));
     }
 
+    /**
+     * C: cauda pesada — 0,2% das chamadas em ~15 s, agrupadas no fim de cada
+     * ciclo de 1.000 (simula stampede periódico de cache).
+     * 0,2 (do ciclo) × 0,01 = 0,002 → a fração precisa ficar ENTRE 0,1% e 1%:
+     * acima de 1% ela contamina o p99; abaixo de 0,1% some do p99.9.
+     */
     public static long perfilC(int callNumber) {
         int cyclePosition = callNumber % 1000;
-        if (cyclePosition >= 800 && rng.nextDouble() < 0.30) {
-            return Math.max(1, (long)(15000 + rng.nextGaussian() * 2000));
+        if (cyclePosition >= 800 && rng.nextDouble() < 0.01) {
+            return Math.max(1, (long) (15_000 + rng.nextGaussian() * 2_000));
         }
-        return Math.max(1, (long)(60 + rng.nextGaussian() * 8));
+        return Math.max(1, (long) (60 + rng.nextGaussian() * 8));
     }
 
-    public static Histogram coletarHistograma(String perfil, int amostras) {
+    public static Histogram coletar(String perfil, int amostras) {
         Histogram hist = new Histogram(1, TimeUnit.SECONDS.toMillis(60), 3);
         for (int i = 0; i < amostras; i++) {
             long latencyMs = switch (perfil) {
                 case "A" -> perfilA();
                 case "B" -> perfilB();
                 case "C" -> perfilC(i);
-                default -> throw new IllegalArgumentException(perfil);
+                default  -> throw new IllegalArgumentException(perfil);
             };
             hist.recordValue(latencyMs);
         }
         return hist;
     }
 
-    public static void imprimirEstatisticas(String nome, Histogram hist) {
+    public static void imprimir(String nome, Histogram h) {
         System.out.printf("""
-            ─────────────────────────────────
-            Perfil %s (%d amostras)
-              Média:   %.1f ms
-              p50:     %.1f ms
-              p90:     %.1f ms
-              p99:     %.1f ms
-              p99.9:   %.1f ms
-              Máx:     %.1f ms
-            ─────────────────────────────────
+            ─────────────────────────────────────────────
+            Perfil %s  (%d amostras)
+              Média:   %8.1f ms
+              p50:     %8d ms
+              p90:     %8d ms
+              p99:     %8d ms
+              p99.9:   %8d ms
+              Máx:     %8d ms
             %n""",
-            nome, hist.getTotalCount(),
-            hist.getMean(),
-            hist.getValueAtPercentile(50.0),
-            hist.getValueAtPercentile(90.0),
-            hist.getValueAtPercentile(99.0),
-            hist.getValueAtPercentile(99.9),
-            (double) hist.getMaxValue()
-        );
+            nome, h.getTotalCount(),
+            h.getMean(),
+            h.getValueAtPercentile(50.0),
+            h.getValueAtPercentile(90.0),
+            h.getValueAtPercentile(99.0),
+            h.getValueAtPercentile(99.9),
+            h.getMaxValue());
     }
 
     public static void main(String[] args) {
-        int amostras = 100_000;
+        // 200.000 amostras: com 0,2% de eventos lentos no perfil C, são ~400
+        // amostras na cauda — suficiente para um p99.9 estável (Tabela 1.1.2-6).
+        int amostras = 200_000;
         System.out.println("=== COMPARAÇÃO DE DISTRIBUIÇÕES ===\n");
 
-        Histogram histA = coletarHistograma("A", amostras);
-        Histogram histB = coletarHistograma("B", amostras);
-        Histogram histC = coletarHistograma("C", amostras);
+        Histogram a = coletar("A", amostras);
+        Histogram b = coletar("B", amostras);
+        Histogram c = coletar("C", amostras);
 
-        imprimirEstatisticas("A (estreita)", histA);
-        imprimirEstatisticas("B (bimodal)", histB);
-        imprimirEstatisticas("C (cauda pesada)", histC);
+        imprimir("A (estreita)",     a);
+        imprimir("B (bimodal)",      b);
+        imprimir("C (cauda pesada)", c);
 
-        System.out.println("Médias próximas, p99.9 completamente diferente:");
-        System.out.printf("  A: %.1f ms  B: %.1f ms  C: %.1f ms%n",
-            histA.getMean(), histB.getMean(), histC.getMean());
+        System.out.printf("Médias:  A=%.1f  B=%.1f  C=%.1f%n",
+            a.getMean(), b.getMean(), c.getMean());
+        System.out.printf("p99.9:   A=%d  B=%d  C=%d%n",
+            a.getValueAtPercentile(99.9),
+            b.getValueAtPercentile(99.9),
+            c.getValueAtPercentile(99.9));
+        System.out.printf("%nPerfil C — média (%.1f) MAIOR que o p99 (%d): assinatura de cauda pesada.%n",
+            c.getMean(), c.getValueAtPercentile(99.0));
     }
 }
 ```
 
-### Parte 2 — Demonstrando coordinated omission
+### Saída esperada — Parte 1
+
+Os valores abaixo são **derivados analiticamente dos parâmetros das distribuições**, não medições pré-colhidas. Como o gerador tem seed fixo, sua execução deve reproduzi-los dentro do erro amostral:
+
+**Tabela 1.1.2-8 — Ordem de grandeza esperada (200.000 amostras)**
+
+| Perfil | Média | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| A (estreita) | ~50 ms | ~50 ms | ~56 ms | ~62 ms | ~66 ms |
+| B (bimodal) | ~96 ms | ~21 ms | ~400 ms | ~482 ms | ~529 ms |
+| C (cauda pesada) | ~90 ms | ~60 ms | ~70 ms | ~79 ms | **~15.000 ms** |
+
+Três leituras que o laboratório existe para produzir:
+
+1. **B e C têm médias quase idênticas** (96 e 90 ms) e p99.9 que diferem por um fator de ~28×. Um dashboard de média não distingue os dois sistemas.
+2. **No perfil C, a média (90 ms) é maior que o p99 (79 ms)** — porque 0,2% das amostras em 15 s deslocam a média sem tocar no p99. É a assinatura de cauda pesada da Seção 2.
+3. **O p90 do perfil B (400 ms) é 19× o p50 (21 ms)** — em uma distribuição bimodal, o percentil "salta" de um modo para o outro. Nenhum valor intermediário ocorre de fato.
+
+### Parte 2 — Coordinated omission
+
+**Listing 1.1.2-3 — `src/main/java/lab/CoordinatedOmissionDemo.java`**
 
 ```java
 package lab;
@@ -708,7 +783,7 @@ import java.util.concurrent.TimeUnit;
 public class CoordinatedOmissionDemo {
 
     public static void main(String[] args) {
-        long expectedIntervalMs = 1; // 1.000 req/s
+        long expectedIntervalMs = 1;   // 1.000 req/s → 1 requisição por ms
         int totalCycles = 10_000;
         int slowCycleIndex = 5_000;
 
@@ -717,12 +792,11 @@ public class CoordinatedOmissionDemo {
 
         for (int i = 0; i < totalCycles; i++) {
             long latencyMs = (i == slowCycleIndex) ? 500 : 1;
-
             semCorrecao.recordValue(latencyMs);
             comCorrecao.recordValueWithExpectedInterval(latencyMs, expectedIntervalMs);
         }
 
-        System.out.println("=== DEMONSTRAÇÃO DE COORDINATED OMISSION ===");
+        System.out.println("=== COORDINATED OMISSION ===");
         System.out.printf("Amostras sem correção: %d%n", semCorrecao.getTotalCount());
         System.out.printf("Amostras com correção: %d%n%n", comCorrecao.getTotalCount());
 
@@ -730,26 +804,17 @@ public class CoordinatedOmissionDemo {
         System.out.println("│ Percentil  │ Sem correção    │ Com correção    │");
         System.out.println("├────────────┼─────────────────┼─────────────────┤");
         for (double p : new double[]{50, 90, 99, 99.9, 99.99}) {
-            System.out.printf("│ p%-9.1f│ %-15.1f │ %-15.1f │%n",
+            System.out.printf("│ p%-9.2f│ %13d ms │ %13d ms │%n",
                 p,
-                (double) semCorrecao.getValueAtPercentile(p),
-                (double) comCorrecao.getValueAtPercentile(p));
+                semCorrecao.getValueAtPercentile(p),
+                comCorrecao.getValueAtPercentile(p));
         }
         System.out.println("└────────────┴─────────────────┴─────────────────┘");
-        System.out.println("\n→ A diferença revela o volume de latência 'escondida' pela omissão.");
     }
 }
 ```
 
-### Análise comparativa
-
-| Métrica | NaiveMetricsCollector | HdrHistogram |
-|---|---|---|
-| Inserção | O(1) amortizado + sync | O(1) puro |
-| Consulta de p99 | O(n log n) + sync | O(log n) por buckets preenchidos |
-| Memória | Cresce sem limite | ~368 KB (constante) |
-| Thread-safety | synchronized (contenção) | Pode ser lock-free com AtomicHistogram |
-| Coordinated omission | Não corrige | Corrige com `recordValueWithExpectedInterval` |
+**O que esperar e por quê.** Uma única requisição de 500 ms em 10.000 gera, com a correção, 499 entradas sintéticas (500 ms, 499 ms, ..., 2 ms) — o histograma corrigido tem 10.499 amostras. Sem correção, o p99 é 1 ms: a travada de meio segundo é uma amostra entre dez mil e some. Com correção, as ~105 amostras acima do p99 vêm todas da cauda sintética, e o p99 sobe para a ordem de **centenas de milissegundos**. Um único evento de 500 ms muda o p99 em duas ordens de grandeza — e essa diferença é exatamente a latência que os usuários viveram e a sua medição não viu.
 
 ### Execução
 
@@ -759,21 +824,12 @@ java -cp target/benchmarks.jar lab.LatencySimulator
 java -cp target/benchmarks.jar lab.CoordinatedOmissionDemo
 ```
 
-### Saída esperada (Parte 1)
-
-```
-Perfil A (estreita):  Média ~50ms  p99 ~62ms   p99.9 ~65ms
-Perfil B (bimodal):   Média ~96ms  p99 ~463ms  p99.9 ~490ms
-Perfil C (cauda):     Média ~65ms  p99 ~78ms   p99.9 ~15.100ms
-
-→ Médias: 50ms, 96ms, 65ms. p99.9: 65ms, 490ms, 15.100ms — 230x de diferença.
-```
-
 ### Exercícios de extensão
 
-1. Modifique `perfilC` para stampede a cada 100 chamadas em vez de 1.000. Como isso afeta a média vs. o p99.9?
-2. Combine os três histogramas com `.add()`. Compare o p99 combinado com a "média dos p99" individuais.
-3. Mude `perfilB` para 95% hit (20ms) e 5% miss (800ms). O p99 fica em qual faixa?
+1. No `perfilC`, troque `0.01` por `0.10` (6% de amostras lentas). O que acontece com o p99? Explique por que a "assinatura" da leitura 2 desaparece.
+2. Combine os três histogramas com `.add()`. Compare o p99 combinado com a média dos três p99 individuais e classifique o erro segundo os contra-exemplos da Seção 3.
+3. Mude o `perfilB` para 95% hit (20 ms) e 5% miss (800 ms). Em qual dos dois modos o p99 passa a cair — e por quê?
+4. Substitua o `NaiveMetricsCollector` por um `ConcurrentHistogram` e meça ambos com JMH em `Mode.SampleTime`, com 4 threads. Compare as **distribuições** do próprio coletor, não só a média.
 
 ---
 
@@ -781,36 +837,41 @@ Perfil C (cauda):     Média ~65ms  p99 ~78ms   p99.9 ~15.100ms
 
 ### "Estávamos monitorando a métrica errada há dois anos"
 
-*Sistema: plataforma de pagamentos B2C, ~200.000 transações/dia. Java 11, Spring Boot 2.6.*
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.** É o sistema da Seção 1, contado pelo processo investigativo.
 
-**Sintomas:**
-- Dashboard mostrava médias confortáveis de 120 ms; SLO de 500ms nunca violado
-- Time de reconciliação reportou registros duplicados de pagamento — usuários clicando duas vezes achando que o primeiro clique não funcionou
-- Suporte recebia tickets de "transação demorou muito" mas os dashboards não confirmavam
+*Sistema: plataforma de pagamentos B2C, ~200.000 transações/dia. Spring Boot, JDK 11 em produção na época.*
 
-**Descoberta:** após adicionar histograma completo ao endpoint principal:
+**Sintomas**
+
+- Dashboard com médias confortáveis de ~120 ms; SLO de 500 ms nunca violado em dois anos.
+- Reconciliação financeira reportando registros duplicados de pagamento.
+- Suporte recebendo tickets de "a transação demorou muito" que os dashboards não confirmavam.
+
+**Primeira medição útil.** Adicionar um histograma completo ao endpoint principal — não um novo dashboard, apenas percentis onde antes só havia média:
 
 ```
-p50:    85 ms
-p90:   140 ms
-p99:   380 ms
-p99.9: 29.400 ms  ← ~200 transações/dia
+p50:     85 ms
+p90:    140 ms
+p99:    380 ms
+p99.9: 29.400 ms  ← 0,1% de 200.000 tx/dia = ~200 transações/dia
 p99.99: 30.000 ms ← timeout do cliente
 
-Padrão temporal: p99.9 explodia a cada 30 minutos durante 90–120 segundos.
+Padrão temporal: o p99.9 explodia a cada 30 minutos, por 90–120 segundos.
 ```
 
-O intervalo de 30 minutos apontou diretamente para o diagnóstico: TTL de 30 minutos no cache de parâmetros de configuração de pagamento.
+**O padrão temporal foi o diagnóstico.** Trinta minutos é um número de configuração, não de física: TTL de cache, job agendado, rotação de token, refresh de pool. Aqui, era o TTL do cache de parâmetros de pagamento.
 
-**Root cause — cache stampede:**
+> **Insight:** o *período* de um sintoma tem mais poder diagnóstico que sua *amplitude*. Antes de investigar por que o p99.9 é alto, descubra se ele é alto o tempo todo ou em rajadas — e, se for em rajadas, qual o intervalo entre elas. Um intervalo regular aponta direto para uma constante de configuração no código.
+
+**Root cause — cache stampede**
 
 ```java
-// Código problemático:
 public PaymentConfig getConfig() {
     PaymentConfig cached = cache.get("payment-config");
     if (cached == null || cached.isExpired()) {
-        // Sem lock — ~150 threads entram aqui simultaneamente na expiração
-        PaymentConfig fresh = externalApi.fetchConfig(); // ~2s de latência
+        // Sem coordenação: TODAS as threads que chegam aqui na expiração
+        // fazem a mesma chamada externa
+        PaymentConfig fresh = externalApi.fetchConfig();  // ~2 s
         cache.put("payment-config", fresh);
         return fresh;
     }
@@ -818,9 +879,9 @@ public PaymentConfig getConfig() {
 }
 ```
 
-Com 150 threads simultâneas no momento da expiração: 150 chamadas à API externa de 2s cada, todas esperando no pool de connections.
+No instante da expiração, todas as threads em voo encontram o cache inválido simultaneamente e disparam a mesma chamada de 2 s. Elas não apenas esperam: competem pelo mesmo pool de conexões HTTP, o que serializa as chamadas e transforma 2 s de latência em dezenas de segundos para as últimas da fila.
 
-**Solução:**
+**Solução — colapsar as requisições concorrentes em uma só**
 
 ```java
 private final ConcurrentHashMap<String, CompletableFuture<PaymentConfig>> loading
@@ -830,7 +891,8 @@ public PaymentConfig getConfig() {
     PaymentConfig cached = cache.get("payment-config");
     if (cached != null && !cached.isExpired()) return cached;
 
-    // computeIfAbsent é atômico — apenas UMA CompletableFuture criada
+    // computeIfAbsent é atômico: apenas UMA CompletableFuture é criada,
+    // e portanto apenas UMA chamada externa acontece
     CompletableFuture<PaymentConfig> future = loading.computeIfAbsent(
         "payment-config",
         key -> CompletableFuture
@@ -841,68 +903,60 @@ public PaymentConfig getConfig() {
             })
     );
 
-    return future.join(); // outras threads aguardam o mesmo Future
+    return future.join();   // as demais threads aguardam o MESMO future
 }
 ```
 
-**Impacto:**
-- p99.9: 29.400 ms → 320 ms
-- Registros duplicados: eliminados
-- Dashboard de média: inalterado em ~125 ms — **o fix seria completamente invisível na métrica antiga**
+O Módulo 1.8.3 trata estratégias de cache — incluindo *refresh-ahead*, que evita a expiração síncrona por completo.
 
-**Lição:** dois anos de cegueira operacional. A métrica errada não apenas não detectou o problema — ativamente impediu que ele fosse encontrado, por aparentar que tudo estava bem.
+**Impacto**
+
+- p99.9: 29.400 ms → ~320 ms.
+- Registros duplicados: eliminados.
+- **Média: inalterada, ~125 ms.** A correção seria completamente invisível na métrica antiga.
+
+**Lição metodológica.** Dois anos de cegueira operacional. Note que o time não estava sendo negligente: tinha dashboard, tinha SLO, tinha alerta. Tinha tudo, exceto a estatística certa — e a estatística errada não é neutra. Ela produz confiança, que é pior que ignorância, porque encerra a investigação antes de começar.
 
 ---
 
 ## 9. Anti-patterns
 
-### Anti-pattern 1 — Calcular a "média dos percentis"
+### Anti-pattern 1 — Fazer aritmética sobre percentis
 
 ```
-❌ p99 da última hora = (p99_min1 + p99_min2 + ... + p99_min60) / 60
-
-Cenário onde falha:
-  59 minutos: p99 = 50ms
-   1 minuto:  p99 = 5.000ms (incidente)
-
-  Média dos p99 = (59 × 50 + 5.000) / 60 = 132ms
-
-  p99 real das amostras combinadas: depende da distribuição completa — pode
-  ser muito maior ou muito menor que 132ms. O único caminho correto é
-  somar os histogramas originais.
+❌ p99 da hora = (p99_min1 + p99_min2 + ... + p99_min60) / 60
+❌ p99 da frota = média do p99 de cada instância
+❌ p99 ponderado por volume de cada janela
 ```
 
-**Regra:** nunca faça aritmética sobre percentis. Combine os histogramas originais.
+Os três são inválidos, e o erro não tem direção previsível: a Seção 3 constrói um caso onde a média dos p99 superestima em 250× e outro onde subestima em 54×, com os mesmos dois valores de latência. **Combine os histogramas originais com `.add()`.**
 
 ### Anti-pattern 2 — Usar o máximo como métrica de SLO
 
-O máximo absoluto é altamente instável:
-- Uma única GC pause longa eleva o máximo e nunca volta ao "normal histórico"
-- Uma falha de rede TCP retransmitida sobe o máximo durante 1 minuto
-- Em 10.000 req/s por 1 hora, qualquer evento raro elevará o máximo
-
-Use p99.9 ou p99.99 para comportamento sistematicamente ruim sem ser dominado por anomalias únicas.
+O máximo absoluto é dominado por eventos únicos: uma pausa longa de GC, uma retransmissão de TCP, um safepoint demorado. Ele sobe e nunca volta ao "normal histórico", porque não existe operação que o reduza. Use p99.9 ou p99.99, que descrevem comportamento sistemático.
 
 ### Anti-pattern 3 — Percentil sem contexto de volume
 
-"Nosso p99 foi de 500ms durante o incidente" — mas durante o incidente, o throughput caiu de 1.000 req/s para 10 req/s. Com 10 req/s, o p99 é o décimo usuário em 100, que pode ser atípico.
+"Nosso p99 foi de 500 ms durante o incidente" — mas durante o incidente o throughput caiu de 1.000 req/s para 10 req/s. Com 10 req/s por 20 segundos, são 200 amostras: o p99 é a segunda amostra mais lenta de todas. Pela Tabela 1.1.2-6, isso não é um p99.
 
 ```
-✅ "Durante o incidente (14:30–14:45):
-    p99 = 500ms, baseado em 9.000 amostras (10 req/s × 15 min × 60s)"
-
-❌ "p99 = 500ms durante o incidente"
+✅ "Durante o incidente (14:30–14:45): p99 = 500 ms sobre 9.000 amostras"
+❌ "p99 = 500 ms durante o incidente"
 ```
 
-### Anti-pattern 4 — Histograma com buckets mal configurados no Prometheus
+### Anti-pattern 4 — Buckets mal configurados no Prometheus
+
+```
+Buckets default do cliente Prometheus (segundos):
+  [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+
+Para um serviço com latência típica de 200 ms, o p99 cai no bucket (0,25 → 0,5].
+A interpolação linear dentro dele tem erro máximo igual à LARGURA do bucket:
+250 ms — mais que a própria latência típica do serviço.
+```
 
 ```java
-// ❌ Buckets padrão do Prometheus:
-// [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10] segundos
-// Para um serviço com latência típica de 200ms, apenas 4 buckets são relevantes:
-// 0.1s, 0.25s, 0.5s, 1s — interpolação linear entre eles introduz erro de até 75ms
-
-// ✅ Use percentileHistogram(true) no Micrometer com range correto:
+// ✅ percentileHistogram(true) com o range real do serviço
 DistributionStatisticConfig.builder()
     .percentileHistogram(true)
     .minimumExpectedValue(Duration.ofMillis(1).toNanos())
@@ -912,11 +966,12 @@ DistributionStatisticConfig.builder()
 
 ### Anti-pattern 5 — Ignorar a forma da distribuição
 
-p99 = 310ms pode ser:
-- Um sistema onde 99% das requisições levam 50ms e 1% leva 310ms (bimodal)
-- Um sistema onde a distribuição é gradual de 10ms a 310ms (unimodal com cauda)
+`p99 = 310 ms` pode ser:
 
-A causa raiz e a solução são completamente diferentes. Sempre olhe a distribuição completa, não apenas os pontos percentuais isolados.
+- um sistema bimodal, onde 99% levam 50 ms e 1% leva 310 ms (dois caminhos de código);
+- um sistema unimodal, onde a latência cresce gradualmente de 10 ms a 310 ms (fila).
+
+A causa raiz e a solução são completamente diferentes — no primeiro caso você procura o caminho lento, no segundo você procura a fila. Um único número percentual não distingue os dois. Olhe o histograma inteiro.
 
 ---
 
@@ -924,124 +979,133 @@ A causa raiz e a solução são completamente diferentes. Sempre olhe a distribu
 
 ### Configuração de métricas
 
-- [ ] Histogramas com percentis (p50, p90, p99, p99.9) estão expostos — não apenas média
+- [ ] Histogramas com percentis (p50, p90, p99, p99.9) expostos — não apenas média
 - [ ] HdrHistogram ou Micrometer com `percentileHistogram(true)` configurado
-- [ ] `highestTrackableValue` ≥ timeout do cliente (com margem de 2x)
-- [ ] `numberOfSignificantValueDigits = 3` (padrão — erro < 0,5%)
-- [ ] Buckets do Prometheus configurados com densidade adequada para o range real de latência
+- [ ] `highestTrackableValue` ≥ timeout do cliente (com margem)
+- [ ] `numberOfSignificantValueDigits = 3` (erro ±0,1%)
+- [ ] Footprint real medido com `getEstimatedFootprintInBytes()` no range escolhido
+- [ ] Buckets do Prometheus com densidade adequada ao range real de latência
+- [ ] `ConcurrentHistogram` (não `Histogram`) onde há registro concorrente
 
 ### Alertas
 
-- [ ] SLO de latência usa percentil (p99 ou p99.9), não média
-- [ ] Alerta baseado em percentil configurado com `for: 5m` mínimo (evita alertas de pico único)
-- [ ] Existe alerta para p99.9 além do alerta de p99 (comportamento de cauda separado do típico)
-- [ ] Alertas testados: injeção artificial de latência confirma que o alerta dispara corretamente
+- [ ] SLO de latência usa percentil, não média
+- [ ] Alerta com `for:` de pelo menos 5 min (evita disparo por pico único)
+- [ ] Existe alerta de p99.9 além do de p99 (cauda separada do típico)
+- [ ] Agregação entre instâncias feita com `sum(rate(..._bucket)) by (le)` antes do `histogram_quantile`
+- [ ] Alertas testados por injeção artificial de latência
 
 ### Coleta e análise
 
-- [ ] Percentis apresentados com volume amostral (quantas req no período)
-- [ ] Jitter (p99 - p50) monitorado separadamente do nível absoluto de latência
-- [ ] Padrão temporal investigado antes de diagnosticar (latência periódica → clock TTL, GC, batch job)
-- [ ] Percentis agregados por soma de histogramas — nunca por média de percentis
+- [ ] Percentis sempre apresentados com o volume amostral do período
+- [ ] Volume suficiente para o percentil reportado (Tabela 1.1.2-6)
+- [ ] Jitter (`p99 − p50`) monitorado à parte do nível absoluto
+- [ ] Padrão **temporal** investigado antes da amplitude (rajada periódica → TTL, GC, job)
+- [ ] Percentis agregados por soma de histogramas — nunca por aritmética
+- [ ] Média comparada ao p99: se a média for maior, existe cauda não investigada
 
 ### Benchmarking
 
-- [ ] JMH usando `@BenchmarkMode(Mode.SampleTime)` para distribuição de latência
-- [ ] Número de amostras suficiente para o percentil de interesse (p99 → 1.000+)
+- [ ] JMH em `@BenchmarkMode(Mode.SampleTime)` para distribuição
+- [ ] Ciente de que o `SampleBuffer` do JMH subamostra métodos rápidos
 - [ ] Coordinated omission considerada no design do load test
-- [ ] `recordValueWithExpectedInterval` em vez de `recordValue` quando aplicável
+- [ ] `recordValueWithExpectedInterval` quando a carga é gerada a taxa fixa
 
 ---
 
 ## 11. Deep Dive
 
-### Histogram cardinality explosion no Prometheus
+### Explosão de cardinalidade no Prometheus
 
-Quando você habilita `percentileHistogram(true)` com muitas labels dinâmicas, você pode criar cardinalidade explosiva:
+`percentileHistogram(true)` combinado com labels dinâmicas multiplica séries de métricas:
 
 ```
-# 10 endpoints × 5 status codes × 50 pods = 2.500 séries
-# Cada série com percentileHistogram = ~100 buckets
-# Total: 250.000 séries de métricas
-
-# Isso causa problemas graves de memória no Prometheus
-# (típico: OOM após algumas horas de coleta)
+10 endpoints × 5 status codes × 50 pods = 2.500 combinações
+Cada combinação com percentileHistogram ≈ 100 buckets
+Total: 250.000 séries — e isso é o caso pequeno
 ```
 
-**Solução:** use labels de baixa cardinalidade para histogramas. Se precisar de percentis por usuário ou por sessão, use HdrHistogram na aplicação e exponha apenas percentis pré-calculados como gauges — não histogramas completos.
+Prometheus mantém cada série ativa em memória; a conta acima derruba instâncias modestas em horas.
+
+**Solução:** histogramas completos apenas em labels de baixa cardinalidade. Onde você precisa de percentis por dimensão de alta cardinalidade, mantenha o HdrHistogram **na aplicação** e exponha apenas os percentis já calculados como gauges:
 
 ```java
-// ✅ Apenas percentis pré-calculados por endpoint (baixa cardinalidade)
-// Atualize a cada intervalo de snapshot
-meterRegistry.gauge("latency.p99", tags, histogram.getValueAtPercentile(99.0));
+// Percentis pré-calculados: 4 séries por combinação em vez de ~100
+meterRegistry.gauge("latency.p99",  tags, histogram.getValueAtPercentile(99.0));
 meterRegistry.gauge("latency.p999", tags, histogram.getValueAtPercentile(99.9));
 ```
 
-### Percentile precision loss além do highestTrackableValue
+O custo dessa escolha é real e precisa ser declarado: gauges de percentil **não são agregáveis entre instâncias** (Seção 3). Você troca a capacidade de agregar pela capacidade de existir.
 
-Se um valor excede `highestTrackableValue`, o HdrHistogram lança `ArrayIndexOutOfBoundsException` por padrão, ou satura no último bucket se você usar `saturatingRecordValue`:
+### Valores acima do `highestTrackableValue`
+
+Se um valor excede `highestTrackableValue` e o auto-resize está desligado, `recordValue` lança `ArrayIndexOutOfBoundsException`. Em um caminho de métricas, isso significa derrubar a requisição por causa da instrumentação — o pior modo de falha possível.
+
+Duas saídas legítimas:
 
 ```java
-// ✅ Configurar com margem acima do timeout real
-Histogram h = new Histogram(1, TimeUnit.SECONDS.toMicros(60), 3); // 60s
+// (a) Clamp explícito — correto quando existe timeout de cliente.
+//     Acima do timeout, o valor exato não tem significado de negócio:
+//     a requisição já falhou.
+h.recordValue(Math.min(valor, h.getHighestTrackableValue()));
 
-// ✅ Usar saturação em vez de exceção para timeouts inesperados
-// (values acima do max são registrados no bucket máximo)
-h.recordValueWithExpectedInterval(Math.min(value, h.getHighestTrackableValue()), interval);
+// (b) Auto-resize — quando o range genuinamente não é conhecido de antemão.
+//     Custa realocação eventual do array de contadores.
+Histogram h = new Histogram(3);   // construtor de 1 arg já é auto-resizing
+h.setAutoResize(true);
 ```
 
-Para sistemas com comportamento de latência ilimitado (ex.: fila com backlog crescente), configure `highestTrackableValue` com base no **timeout do cliente**, não na latência esperada.
+Não existe um método `saturatingRecordValue` na API — o clamp é escrito por você. Para sistemas com latência potencialmente ilimitada (fila com backlog crescente), dimensione pelo **timeout do cliente**, não pela latência esperada.
 
-### Outlier removal — quando é válido?
+### Remoção de outliers — quando é válida?
 
-Uma pergunta frequente: "posso remover os outliers antes de calcular os percentis?"
+Pergunta frequente: "posso remover os outliers antes de calcular os percentis?"
 
-**Resposta:** apenas em benchmarks de laboratório onde você pode explicar **mecanisticamente** por que o outlier é um artefato — por exemplo:
+**Em benchmark de laboratório:** apenas quando você consegue explicar **mecanicamente** por que aquele ponto é um artefato — e a explicação precisa ser verificável, não conveniente.
 
 ```java
-// Válido: descartar primeira medição após GC confirmada pelo JFR
-// Inválido: descartar "os valores acima do p99" — isso elimina exatamente
-//           o que você precisa medir
-
-// Padrão correto: separar coleta de artefatos conhecidos
-if (wasGcPauseDuringMeasurement()) {
-    warmupHistogram.recordValue(value); // conta mas não entra no resultado
+// Válido: separar amostras que coincidem com uma pausa de GC confirmada pelo JFR
+if (houvePausaDeGcDurante(inicio, fim)) {
+    artefatos.recordValue(valor);      // registrado, mas fora do resultado
 } else {
-    measurementHistogram.recordValue(value);
+    medicao.recordValue(valor);
 }
+
+// Inválido: "descartar valores acima do p99" — isso remove exatamente
+//           o fenômeno que você está tentando medir
 ```
 
-Em sistemas de produção, **nunca remova outliers do histograma de SLO**. Um p99.9 de 28.000ms removido "porque é anomalia" é exatamente o dado que o time financeiro encontrou 2 anos depois na reconciliação.
+**Em produção: nunca.** Um p99.9 de 28.000 ms descartado "porque é anomalia" é precisamente o dado que o time financeiro da Seção 1 encontrou dois anos depois, na reconciliação.
 
-### O "HDR" em HdrHistogram: por que range dinâmico importa
+### O "HDR": por que range dinâmico importa
 
-O problema com histogramas de range fixo: se você tem latência normal de 50ms mas ocasionalmente 30.000ms (timeout), um histograma com 100 buckets de largura igual teria buckets de 300ms cada — incapaz de distinguir 50ms de 350ms.
+Um histograma de buckets uniformes precisa escolher entre range e precisão. Para cobrir 1 ms a 30.000 ms com 100 buckets, cada um teria 300 ms de largura — incapaz de distinguir 50 ms de 340 ms, que é justamente a diferença entre "saudável" e "violando o SLO".
 
-O HdrHistogram usa buckets de largura crescente exponencialmente — precisão relativa constante em todo o range:
-
-```
-Latência 50ms:  precisão de ±0,25ms (0,5% de 50ms)
-Latência 5.000ms: precisão de ±25ms (0,5% de 5.000ms)
-Latência 28.000ms: precisão de ±140ms (0,5% de 28.000ms)
-```
-
-Isso é "high dynamic range": precisão relativa constante, não absoluta. Relevante para sistemas onde a latência pode variar em ordens de magnitude (1ms a 30.000ms).
-
-### Distributed latency composition
-
-Em sistemas distribuídos com tracing (OpenTelemetry, Jaeger), a latência de uma operação de ponta-a-ponta é a **soma** das latências de cada span. O percentil do sistema composto não é simplesmente aditivo:
+O HdrHistogram usa buckets de largura exponencialmente crescente, o que dá **precisão relativa constante**:
 
 ```
-Se serviço A tem p99 = 100ms e serviço B tem p99 = 150ms,
-o p99 de A → B não é 250ms.
-
-O p99 do sistema composto depende da correlação entre as latências de A e B:
-- Se independentes: P(A > 100ms OU B > 150ms) ≈ 2% → p98 composto
-- Se correlacionados (mesmo usuário, mesmo GC, mesmo hot partition):
-  o p99 composto pode ser muito maior
+Latência     50 ms:  precisão ±0,05 ms   (0,1% de 50)
+Latência  5.000 ms:  precisão ±5 ms      (0,1% de 5.000)
+Latência 28.000 ms:  precisão ±28 ms     (0,1% de 28.000)
 ```
 
-Ferramentas de distributed tracing como Jaeger calculam o percentil end-to-end corretamente porque somam as durações dos spans individuais — não os percentis separados.
+Precisão relativa constante, não absoluta. É o que permite um único histograma cobrir latências que variam em ordens de magnitude — o caso normal em qualquer sistema com timeout.
+
+### Composição de latência em sistemas distribuídos
+
+Em tracing distribuído (OpenTelemetry, Jaeger), a latência ponta a ponta é a soma das durações dos spans. O percentil do composto **não** é a soma dos percentis:
+
+```
+Se A tem p99 = 100 ms e B tem p99 = 150 ms,
+o p99 de A → B NÃO é 250 ms.
+
+- Se as latências forem independentes:
+  P(A lento OU B lento) ≈ 1 - 0,99² ≈ 2% → o composto viola em ~2%, não 1%
+- Se forem correlacionadas (mesmo host, mesma pausa de GC, mesma partição quente):
+  o p99 composto pode ser muito maior, porque os eventos ruins coincidem
+```
+
+Ferramentas de tracing calculam o percentil ponta a ponta corretamente porque somam as **durações** de cada trace e só então extraem o percentil — nunca somam percentis. É a mesma regra da Seção 3, aplicada no espaço em vez de no tempo.
 
 ---
 
@@ -1049,17 +1113,17 @@ Ferramentas de distributed tracing como Jaeger calculam o percentil end-to-end c
 
 ### Básico
 
-**B1 — Compreensão**
+**B1 — Combinação de percentis**
 
-Um sistema tem 50.000 req/s. Em uma hora, você coleta: 55 minutos com p99 = 80ms e 5 minutos com p99 = 2.000ms (incidente). Um colega calcula a "média dos p99" e reporta "p99 da hora foi 240ms". Por que esse número é matematicamente incorreto? Como você calcularia o p99 correto?
+Um sistema tem 50.000 req/s. Em uma hora você coleta 55 minutos com p99 = 80 ms e 5 minutos com p99 = 2.000 ms (incidente). Um colega calcula a "média dos p99" e reporta "o p99 da hora foi 240 ms". Por que o número é inválido? Em que direção ele erra — e você consegue saber isso sem mais informação?
 
 **B2 — Por que**
 
-Por que o desvio padrão é inadequado para descrever variância de latência? Dê um exemplo numérico concreto onde o desvio padrão leva a uma conclusão errada.
+Por que o desvio padrão é inadequado para descrever variância de latência? Dê um exemplo numérico concreto onde ele leva a uma conclusão absurda.
 
-**B3 — HdrHistogram básico**
+**B3 — Configuração do HdrHistogram**
 
-Você precisa medir latência de um serviço de pagamentos (latência normal: 10ms–500ms, timeout: 30s, SLO p99.9 < 1s). Quais valores usar para `lowestDiscernibleValue`, `highestTrackableValue` e `numberOfSignificantValueDigits`? Justifique cada escolha.
+Você precisa medir latência de um serviço de pagamentos (latência normal 10–500 ms, timeout de cliente 30 s, SLO `p99.9 < 1 s`). Escolha `lowestDiscernibleValue`, `highestTrackableValue` e `numberOfSignificantValueDigits`, e justifique cada um. Que classe do HdrHistogram você usaria se várias threads registrarem simultaneamente?
 
 ---
 
@@ -1067,56 +1131,116 @@ Você precisa medir latência de um serviço de pagamentos (latência normal: 10
 
 **I1 — Coordinated omission**
 
-Você tem 500 req/s. Um load test síncrono com 500 threads mede p99 = 120ms. O servidor tem um GC pause de 800ms por 3 segundos (1.500 requisições ficaram na fila). O que acontece com o throughput medido durante o pico? O p99 reportaria corretamente o impacto? Como corrigir?
+Você gera 500 req/s com um load test síncrono de 500 threads e mede p99 = 120 ms. Durante o teste, o servidor sofre uma pausa de 800 ms e fica degradado por 3 segundos. O que acontece com o throughput *medido* nesse intervalo? O p99 reportado reflete o impacto? Como corrigir, e qual `expectedInterval` usar?
 
 **I2 — Diagnóstico por padrão temporal**
 
-Seu serviço tem (2.000 req/s):
-```
-p50: 45ms  |  p90: 82ms  |  p99: 310ms  |  p99.9: 8.500ms
-```
-O SLO é "p99 < 200ms". Que informação adicional você precisaria antes de investigar? Qual padrão temporal investigaria primeiro e por quê?
+Seu serviço (2.000 req/s) apresenta: `p50 = 45 ms | p90 = 82 ms | p99 = 310 ms | p99.9 = 8.500 ms`, com SLO de `p99 < 200 ms`. Que informação você precisa **antes** de investigar? Qual característica dos dados investigaria primeiro, e por quê?
 
 **I3 — Serviços encadeados**
 
-Um sistema tem 3 serviços em série, cada um com p99 = 99% (1% de requisições lentas). Qual é a probabilidade de uma requisição end-to-end ser lenta? Se o SLO externo é p99, qual deve ser o SLO de cada serviço interno para que o sistema composto atinja p99 com 3 serviços?
+Três serviços em série, cada um com 1% de requisições lentas. Qual a probabilidade de uma requisição ponta a ponta ser lenta? Se o SLO externo é p99, qual SLO cada serviço interno precisa cumprir?
 
 ---
 
 ### Avançado
 
-**A1 — Cardinality explosion**
+**A1 — Cardinalidade**
 
-Você tem 100 endpoints, 5 status codes e 20 pods. Ao habilitar `percentileHistogram(true)` com todas essas labels, quantas séries de métricas o Prometheus cria (assumindo ~100 buckets por histograma)? Quais são as consequências? Proponha uma arquitetura alternativa que preserve a precisão dos percentis sem a explosão de cardinalidade.
+Com 100 endpoints, 5 status codes e 20 pods, quantas séries o Prometheus cria ao habilitar `percentileHistogram(true)` (assuma ~100 buckets)? Quais as consequências? Proponha uma arquitetura alternativa e **declare o que ela custa**.
 
 **A2 — Composição de histogramas**
 
-Escreva código Java usando HdrHistogram para: (a) criar histogramas para 4 instâncias de serviço rodando em paralelo; (b) simular latências diferentes por instância (uma instância mais lenta); (c) combinar os 4 histogramas corretamente; (d) demonstrar que o p99 combinado reflete o comportamento da instância lenta, e que a "média dos p99" das 4 instâncias estaria incorreta.
+Escreva código Java com HdrHistogram que: (a) cria histogramas para 4 instâncias de um serviço; (b) simula latências diferentes, com uma instância degradada; (c) combina os quatro corretamente; (d) demonstra numericamente que o p99 combinado reflete a instância lenta e que a "média dos p99" das quatro estaria errada.
 
-**A3 — Correção de coordinated omission avançada**
+**A3 — Coordinated omission sob carga variável**
 
-Um serviço recebe carga variável: 200 req/s durante o dia e 50 req/s à noite. Você quer calcular o p99 de latência dos últimos 30 dias usando HdrHistogram com `recordValueWithExpectedInterval`. O `expectedInterval` deve ser o mesmo durante o dia e à noite? Qual seria a abordagem correta para sistemas com carga variável?
+Um serviço recebe 200 req/s de dia e 50 req/s à noite. Você quer o p99 dos últimos 30 dias usando `recordValueWithExpectedInterval`. O `expectedInterval` deve ser o mesmo nos dois períodos? Qual a abordagem correta, e por que a alternativa "usar a média das taxas" falha?
 
 ---
 
 <details>
 <summary>Gabarito — clique para expandir</summary>
 
-**B1:** A "média dos p99" é incorreta porque percentis não são combináveis por aritmética. O p99 de uma hora é o valor da posição 99% de todas as 180M amostras combinadas. Com 50.000 req/s × 55 min: 165M amostras com p99 = 80ms, e 50.000 × 5 min = 15M amostras do incidente. O p99 real está na posição 178,2M — que pode estar dentro das 15M amostras do incidente. Você só pode calcular corretamente somando os histogramas originais com `.add()`.
+**B1:** É inválido porque percentis não são combináveis por aritmética — o p99 da hora é o valor na posição 99% das 180 milhões de amostras combinadas, e nada nos p99 parciais determina esse valor. **E não, você não pode saber a direção do erro sem mais informação:** a Seção 3 constrói, com os mesmos dois valores de latência, um caso onde a média dos p99 superestima em 250× e outro onde subestima em 54×. O que decide é a *distribuição interna* de cada janela, que o p99 já descartou. Único caminho correto: somar os histogramas originais com `.add()` e extrair o p99 do resultado.
 
-**B2:** Desvio padrão assume distribuição gaussiana, que latência nunca é. Exemplo: 1.000 medições — 990 em 50ms e 10 em 5.000ms. Média = 99,5ms; desvio padrão ≈ 486ms (maior que a maioria dos valores). O desvio padrão "diz" que valores típicos estão em [-386ms, 585ms] — absurdo. p50 = 50ms e p99 = 5.000ms descrevem corretamente: 99% normal, 1% 100x mais lento.
+**B2:** O desvio padrão pressupõe distribuição gaussiana, que latência nunca é (assimétrica, com piso em zero, frequentemente bimodal e com cauda pesada). Exemplo: 1.000 medições, 990 em 50 ms e 10 em 5.000 ms. Média ≈ 99,5 ms; desvio padrão ≈ 493 ms. O intervalo "média ± 1 desvio" é `[−394 ms, 593 ms]`: inclui tempo negativo, não contém o caso típico (50 ms) e não contém o caso ruim (5.000 ms). Já `p50 = 50 ms` e `p99 = 5.000 ms` descrevem a realidade exatamente: 99% normal, 1% cem vezes mais lento.
 
-**B3:** `lowestDiscernibleValue = 1` (1ms — valores abaixo são arredondados, latência normal ≥ 10ms então OK). `highestTrackableValue = 30.000` (30s = timeout do cliente + margem). `numberOfSignificantValueDigits = 3` (±0,5% → ±5ms para p99.9 < 1.000ms — irrelevante para a decisão).
+**B3:** `lowestDiscernibleValue = 1` na unidade escolhida (com a latência normal ≥ 10 ms, medir em milissegundos com discernibilidade de 1 ms é suficiente; em microssegundos, use 1.000). `highestTrackableValue = 30.000 ms` — o **timeout do cliente**, não a latência esperada, porque é a cauda que interessa e ela vive perto do timeout. `numberOfSignificantValueDigits = 3` → erro ±0,1%, ou seja ±1 ms para um SLO de p99.9 < 1.000 ms: irrelevante para a decisão. Com registro concorrente, use **`ConcurrentHistogram`** — `Histogram` não é thread-safe, e `SynchronizedHistogram` reintroduz exatamente o lock que o Módulo 1.1.1 removeu.
 
-**I1:** Durante o GC pause de 800ms, as 500 threads esperam respostas das requisições correntes. Nenhuma nova req é enviada → throughput medido cai para ~0. Isso é coordinated omission: as 1.500 requisições que "deveriam ter chegado" durante 3s não foram enviadas nem registradas. Correção: `recordValueWithExpectedInterval(measuredLatency, 2ms)` (500 req/s = 1 req/2ms) adicionaria entradas sintéticas para cada 2ms de intervalo perdido.
+**I1:** Com 500 threads síncronas, durante a degradação cada thread fica presa aguardando resposta e **não envia novas requisições** — o throughput medido despenca para perto de zero justamente quando o servidor está pior. O p99 **não** reflete o impacto: as requisições que deveriam ter chegado durante os 3 s nunca existiram, então a cauda que os usuários reais viveriam não aparece no histograma. Correção: `recordValueWithExpectedInterval(latenciaMedida, 2)` — a 500 req/s, o intervalo pretendido é 1 requisição a cada 2 ms. O HdrHistogram insere as entradas sintéticas para cada intervalo de 2 ms coberto pela latência observada.
 
-**I2:** Informação adicional necessária: padrão temporal dos percentis — o p99.9 de 8.500ms é constante ou ocorre em rajadas periódicas? Investigar primeiro: correlacionar timestamps dos eventos p99.9 > 1.000ms com GC pauses (GC log), TTL de cache (rajadas com intervalo regular), e jobs agendados (@Scheduled, Quartz).
+**I2:** *Informação necessária antes de investigar:* (1) o volume amostral por trás do p99.9 — a 2.000 req/s, uma janela de 5 min dá 600.000 amostras, suficiente (Tabela 1.1.2-6), mas confirme; (2) o **padrão temporal** do p99.9 — ele é constante ou em rajadas? *O que investigar primeiro:* o padrão temporal, porque o período tem mais poder diagnóstico que a amplitude. Intervalo regular de dezenas de minutos → TTL de cache ou job agendado. Intervalo de segundos → GC. Coincidência com deploy → regressão de código. Sem correlação temporal alguma → provavelmente distribuição bimodal estrutural (caminho de código lento), e aí o alvo é o histograma completo, não o eixo do tempo.
 
-**I3:** P(pelo menos um lento) = 1 - (0,99)³ ≈ 3%. O sistema composto tem ~3% de requisições lentas (p97, não p99). Para que o sistema composto atinja p99 com 3 serviços: cada serviço precisa de ~p99.67 (0,33% de requisições lentas), pois 1 - (1 - 0.0033)³ ≈ 1%.
+**I3:** `P(ao menos um lento) = 1 − (0,99)³ ≈ 2,97%`, ou seja ~3% — o sistema composto se comporta como p97, não p99. Para o composto atingir p99: `1 − (1−x)³ = 0,01` → `x = 1 − 0,99^(1/3) ≈ 0,33%`, isto é, cada serviço interno precisa de um SLO de **p99.67**. Regra prática: SLOs internos são sempre mais restritivos que o externo, e a diferença cresce com o número de saltos.
 
-**A1:** 100 × 5 × 20 × 100 = 10.000.000 séries. Consequências: OOM no Prometheus em horas, scraping timeout, degradação de toda a observabilidade. Arquitetura alternativa: manter HdrHistogram na aplicação com todas as labels, expor apenas percentis pré-calculados como gauges (p50, p90, p99, p99.9) — 100 × 5 × 20 × 4 = 40.000 séries, gerenciável.
+**A1:** `100 × 5 × 20 × 100 = 10.000.000` séries. Consequências: consumo de memória que derruba o Prometheus em horas, timeout de scraping, e degradação de **toda** a observabilidade — inclusive das métricas que funcionavam. Alternativa: manter o HdrHistogram na aplicação com toda a granularidade e expor apenas percentis pré-calculados como gauges → `100 × 5 × 20 × 4 = 40.000` séries, gerenciável. **O que custa:** gauges de percentil não são agregáveis (Seção 3) — você perde a capacidade de calcular o p99 da frota, ou de qualquer recorte que não tenha sido previsto na hora de instrumentar. Se essa agregação for necessária, o caminho é reduzir a cardinalidade das labels (remover `pod`, agrupar status codes em classes) e manter o histograma real.
 
-**A3:** Não — o `expectedInterval` deve refletir a taxa de chegada **no momento da medição**. Durante o dia (200 req/s): `expectedInterval = 5ms` (1/200 × 1000). À noite (50 req/s): `expectedInterval = 20ms`. Usar intervalo fixo subestima a latência durante o dia (muitas requisições que "deveriam ter chegado" em 5ms são tratadas como se fossem em 20ms). Abordagem correta: calcular `expectedInterval = 1000 / currentRatePerSecond` dinamicamente, ou manter dois histogramas separados (dia/noite) e combiná-los via `.add()` ao final.
+**A2:**
+
+```java
+package lab;
+
+import org.HdrHistogram.Histogram;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
+
+public class HistogramCompositionDemo {
+
+    static Histogram simular(long medianaMs, long caudaMs, double fracaoCauda,
+                             int amostras, long seed) {
+        Histogram h = new Histogram(1, TimeUnit.SECONDS.toMillis(60), 3);
+        Random rng = new Random(seed);
+        for (int i = 0; i < amostras; i++) {
+            boolean lenta = rng.nextDouble() < fracaoCauda;
+            long v = lenta
+                ? Math.max(1, (long) (caudaMs  + rng.nextGaussian() * caudaMs  * 0.1))
+                : Math.max(1, (long) (medianaMs + rng.nextGaussian() * medianaMs * 0.1));
+            h.recordValue(v);
+        }
+        return h;
+    }
+
+    public static void main(String[] args) {
+        int amostras = 100_000;
+
+        // Três instâncias saudáveis e uma degradada (cauda 20× mais frequente).
+        Histogram[] instancias = {
+            simular(50, 400, 0.005, amostras, 1),
+            simular(50, 400, 0.005, amostras, 2),
+            simular(50, 400, 0.005, amostras, 3),
+            simular(50, 400, 0.100, amostras, 4)   // ← degradada
+        };
+
+        double somaDosP99 = 0;
+        for (int i = 0; i < instancias.length; i++) {
+            long p99 = instancias[i].getValueAtPercentile(99.0);
+            somaDosP99 += p99;
+            System.out.printf("Instância %d: p99 = %5d ms%n", i + 1, p99);
+        }
+        double mediaDosP99 = somaDosP99 / instancias.length;
+
+        // ✅ Combinação correta: somar os histogramas, depois extrair o percentil.
+        Histogram frota = new Histogram(1, TimeUnit.SECONDS.toMillis(60), 3);
+        for (Histogram h : instancias) {
+            frota.add(h);
+        }
+        long p99Real = frota.getValueAtPercentile(99.0);
+
+        System.out.printf("%n\"Média dos p99\": %8.1f ms   ← INVÁLIDO%n", mediaDosP99);
+        System.out.printf("p99 real (%d amostras): %5d ms%n",
+            frota.getTotalCount(), p99Real);
+        System.out.printf("Erro relativo: %.1f%%%n",
+            Math.abs(mediaDosP99 - p99Real) / p99Real * 100);
+    }
+}
+```
+
+*Leitura esperada* (valores analíticos a partir dos parâmetros; confirme com a sua execução): as três instâncias saudáveis têm 0,5% de cauda, abaixo de 1% — o p99 de cada uma cai no **modo rápido**, em torno de `50 + 2,58 × 5 ≈ 63 ms`. A instância degradada tem 10% de cauda, então seu p99 cai no **modo lento**, em torno de `400 + 1,28 × 40 ≈ 451 ms`. A "média dos p99" fica em `(63×3 + 451)/4 ≈ 160 ms`. Já no histograma combinado, a frota tem `(0,005×3 + 0,10)/4 ≈ 2,9%` de amostras lentas — acima de 1% —, e portanto o **p99 real cai no modo lento, ~416 ms**.
+
+A média dos p99 subestima o real por um fator de ~2,6, e o faz exatamente na direção que esconde o incidente: dilui a instância ruim nas boas, que é o oposto do que um SLO precisa fazer. Troque a instância degradada por uma *melhor* que as demais e o erro inverte de sinal — os dois contra-exemplos da Seção 3, agora no espaço em vez de no tempo.
+
+**A3:** Não — o `expectedInterval` precisa refletir a taxa de chegada **pretendida no momento de cada medição**. De dia (200 req/s): `expectedInterval = 5 ms`. À noite (50 req/s): `20 ms`. Um intervalo fixo distorce nas duas direções: usar 20 ms o dia inteiro trata como um único evento a lentidão que deveria gerar quatro entradas sintéticas (subestima a cauda diurna); usar 5 ms à noite fabrica entradas que jamais teriam sido enviadas (superestima a cauda noturna). *Por que a média das taxas falha:* `expectedInterval` não é um parâmetro estatístico do período, é o intervalo real entre chegadas pretendidas — uma média de 125 req/s não descreve nenhum dos dois regimes e erra em ambos. *Abordagem correta:* calcular `expectedInterval = 1.000 / taxaAtualPorSegundo` dinamicamente na janela de coleta; ou manter histogramas separados por regime, cada um com seu intervalo, e combiná-los com `.add()` no final — que é a única operação de agregação válida (Seção 3).
 
 </details>
 
@@ -1124,16 +1248,17 @@ Um serviço recebe carga variável: 200 req/s durante o dia e 50 req/s à noite.
 
 ## 13. Resumo Executivo
 
-- **Latência é uma distribuição, não um número:** a média esconde comportamento de cauda que afeta diretamente usuários reais. p50, p90, p99 e p99.9 são o mínimo obrigatório.
-- **A métrica errada cria cegueira:** dois anos de SLO "cumprido" enquanto 9.600 transações/dia sofriam timeout. O problema foi invisível até adicionar percentis ao dashboard.
-- **HdrHistogram resolve o problema de escalabilidade:** O(1) para inserção, memória constante (~368 KB para 1µs–1h), combinável e com suporte a correção de coordinated omission — versus O(n log n) e memória ilimitada do método naïve.
-- **Percentis não são combináveis por aritmética:** o p99 da última hora não é a média dos p99 de cada minuto. Combine histogramas originais com `.add()` — nunca faça aritmética sobre os percentis resultantes.
-- **Desvio padrão é incorreto para latência:** assume distribuição gaussiana, que latência nunca é. Remova do seu dashboard e substitua por percentis.
-- **Coordinated omission subestima latência real:** load tests síncronos param de enviar durante lentidão, escondendo o impacto na cauda. Use `recordValueWithExpectedInterval` para corrigir, ou geradores de carga com injeção por schedule.
-- **GC é a principal fonte de cauda pesada na JVM:** correlacione timestamps de percentis altos com pausas no GC log antes de procurar a causa em lógica de aplicação.
-- **Padrão temporal identifica a causa:** p99.9 que explode a cada 30 minutos → TTL de cache. A cada hora → job agendado. Correlato com deploy → regressão de código. O padrão tem mais poder diagnóstico que o valor absoluto.
-- **Serviços encadeados amplificam latência ruim:** com 3 serviços cada um com p99, o sistema composto viola o SLO em ~3% das requisições. SLOs internos devem ser mais restritivos que o SLO externo.
-- **Cardinality explosion no Prometheus:** `percentileHistogram(true)` com labels de alta cardinalidade cria milhões de séries e derruba o Prometheus. Use percentis pré-calculados como gauges para alta cardinalidade.
+- **Latência é uma distribuição, não um número:** a média esconde a cauda que afeta usuários reais. p50, p90, p99 e p99.9 são o mínimo obrigatório.
+- **Se a média for maior que o p99, existe uma cauda que ninguém está olhando.** É a assinatura de distribuição de cauda pesada, e o único caso em que a média carrega informação — a de que ela própria é inútil.
+- **A métrica errada não é neutra:** ela produz confiança. Dois anos de SLO "cumprido" enquanto ~200 transações/dia estouravam o timeout do cliente; o problema só apareceu quando alguém trocou média por percentis.
+- **HdrHistogram resolve a escalabilidade:** inserção O(1), memória constante (~185 KB para a faixa 1 ns–1 h a 3 dígitos), combinável e com correção de coordinated omission — contra O(n log n) e memória ilimitada do método ingênuo.
+- **Percentis não são combináveis por aritmética, e o erro é ilimitado nos dois sentidos:** com os mesmos dados, a "média dos p99" pode superestimar em 250× ou subestimar em 54×. Some os histogramas originais com `.add()`.
+- **Desvio padrão é incorreto para latência:** pressupõe distribuição gaussiana. Remova do dashboard; substitua por percentis.
+- **Coordinated omission engana duas vezes:** subestima a cauda e superestima a capacidade. Corrija com `recordValueWithExpectedInterval` ou use geradores com injeção por schedule.
+- **Nos coletores modernos, a cauda não vem mais de "pausas de GC":** ZGC e Shenandoah (ambos generacionais no baseline 25) têm pausas sub-milissegundo. O que machuca o p99.9 é *allocation stall* e a CPU tomada pelas threads concorrentes — dois fenômenos com dois remédios.
+- **O padrão temporal diagnostica melhor que a amplitude:** p99.9 explodindo a cada 30 min → TTL de cache. A cada hora → job agendado. Correlato com deploy → regressão. O período aponta para uma constante no código.
+- **Percentil sem volume amostral não é percentil:** um p99 sobre 200 amostras é a segunda amostra mais lenta. Sempre reporte o número de amostras junto.
+- **Serviços encadeados amplificam:** três serviços com 1% de lentidão cada produzem ~3% no composto. SLOs internos precisam ser mais restritivos que o externo — p99.67 cada, para um p99 ponta a ponta.
 
 ---
 
@@ -1141,19 +1266,19 @@ Um serviço recebe carga variável: 200 req/s durante o dia e 50 req/s à noite.
 
 ### Conexão com o Módulo 1.1.3
 
-Este módulo aprofundou como **medir** latência corretamente. O **Módulo 1.1.3 — Latência, Throughput e Little's Law: Modelos Mentais Quantitativos** completa a base analítica com os modelos que relacionam essas grandezas entre si.
+Este módulo tratou de **medir** latência corretamente. O **Módulo 1.1.3 — Latência, Throughput e Little's Law: Modelos Mentais Quantitativos** fecha a base analítica com os modelos que relacionam latência, throughput e concorrência entre si — e que permitem **prever** o comportamento antes de medi-lo, como já foi feito na Tabela 1.1.1-1 do módulo anterior.
 
 ### O que você aprenderá
 
-- A Lei de Little derivada rigorosamente: N = λ × W e as três formas de usá-la em diagnóstico
-- Por que o throughput máximo de um sistema não aumenta linearmente com a concorrência — e como a Universal Scalability Law modela isso
-- Como calcular o número correto de threads, conexões e workers para um dado SLO
-- O modelo M/M/1 aplicado: quando utilização de 80% já cria degradação perceptível de latência
-- Coordinated omission revisitada com o modelo matemático completo de filas
+- A Lei de Little (`N = λ × R`) derivada rigorosamente, e suas três formas de uso em diagnóstico.
+- Por que o throughput máximo não cresce linearmente com a concorrência — e como a Universal Scalability Law modela o ponto em que adicionar recursos piora o sistema.
+- Como calcular o número correto de threads, conexões e workers para um dado SLO, em vez de copiar o default do framework.
+- O modelo M/M/1 aplicado: por que 80% de utilização já degrada a latência de forma perceptível.
+- Como usar a Lei de Little como *sanity check* — se `N`, `λ` e `R` medidos não fecham, alguma medição está errada.
 
 ### Evolução de conhecimento
 
-No módulo 1.1.2 você aprendeu **como** medir latência corretamente e **por que** certas ferramentas (HdrHistogram) são necessárias. No 1.1.3 você aprenderá **como modelar** o sistema quantitativamente — para prever o que acontece com a latência antes de a carga chegar, e para dimensionar recursos antes que o problema ocorra em produção.
+No 1.1.2 você aprendeu **como** medir latência corretamente e **por que** certas ferramentas são necessárias. No 1.1.3 você aprenderá a **modelar** o sistema quantitativamente — a prever a latência antes de a carga chegar, e a dimensionar recursos antes de o incidente acontecer.
 
 ---
 
@@ -1161,9 +1286,9 @@ No módulo 1.1.2 você aprendeu **como** medir latência corretamente e **por qu
 
 | Fonte | Tipo | Por que ler |
 |---|---|---|
-| Gil Tene — "How NOT to Measure Latency" (QCon 2015, 40 min) | Vídeo | Criador do HdrHistogram demonstra coordinated omission com dados reais. Assista antes de qualquer trabalho com load testing. |
-| HdrHistogram — GitHub + JavaDoc | Código + docs | Algoritmo completo, API, `recordValueWithExpectedInterval`. Seção "Histogram Correction for Coordinated Omission". |
-| Brendan Gregg — *Systems Performance* 2ª ed., Cap. 2.9 | Livro | Percentis, distribuições, erros comuns de estatística em análise de performance de sistemas. |
-| Prometheus — Histograms and summaries | Documentação oficial | Diferença entre histograma e summary, `histogram_quantile`, configuração de buckets. |
-| Micrometer — Histograms and percentiles | Documentação oficial | `percentileHistogram`, `serviceLevelObjectives`, `percentiles` no Spring Boot / Quarkus. |
-| Heinrich Hartmann — "Statistics for Engineers" (Velocity 2015, 40 min) | Vídeo | Estatística aplicada a sistemas de produção: quando usar cada métrica, distribuições na prática. |
+| Gil Tene — "How NOT to Measure Latency" (QCon London 2015) | Vídeo | O criador do HdrHistogram demonstra coordinated omission com dados reais. Assista antes de qualquer trabalho com load testing. |
+| HdrHistogram — README + JavaDoc (GitHub) | Código + docs | Algoritmo completo, API, e a seção "Histogram Correction for Coordinated Omission". Fonte do footprint de ~185 KB citado na Seção 3. |
+| Brendan Gregg — *Systems Performance* (2ª ed., 2020), Cap. 2 | Livro | Percentis, distribuições e erros comuns de estatística em análise de performance de sistemas. |
+| Prometheus — "Histograms and summaries" | Documentação oficial | Diferença entre histogram e summary, comportamento do `histogram_quantile`, configuração de buckets. |
+| Micrometer — "Histograms and percentiles" | Documentação oficial | `percentileHistogram`, `serviceLevelObjectives` e `percentiles` no Spring Boot / Quarkus — e por que os três significam coisas diferentes. |
+| Heinrich Hartmann — "Statistics for Engineers" (Velocity 2015) | Vídeo / artigo | Estatística aplicada a sistemas de produção: qual métrica usar em cada situação, e por que agregar percentis é o erro mais comum de todos. |

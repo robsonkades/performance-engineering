@@ -1,9 +1,10 @@
 # Módulo 1.7.1 — Linux e OS para Engenheiros JVM
 
-> **Pré-requisitos:** Módulo 1.1.1 (Metodologia), Módulo 1.2.1 (Mapa da JVM)
+> **Pré-requisitos:** [Módulo 1.1.1 — Metodologia], [Módulo 1.2.1 — Mapa da JVM], [Módulo 1.3.2 — Lendo GC Logs]
 > **Tempo estimado:** 4–5 horas
 > **Pilar:** 7 — Plataforma, OS & Hardware
 > **Nível:** 1 — Foundations
+> **Baseline:** OpenJDK 25 LTS (HotSpot) sobre Linux com cgroups v2. Comportamentos que mudaram por versão de kernel ou de JDK são sinalizados.
 
 ---
 
@@ -11,1072 +12,956 @@
 
 ### Qual problema isso resolve
 
-A JVM não roda no vácuo — ela é um processo Linux sujeito a todas as regras, limitações e comportamentos do kernel. Engenheiros Java que tratam o OS como caixa preta cometem erros custosos e difíceis de diagnosticar:
+> **Caso composto para fins didáticos, baseado em padrões recorrentes.**
 
-- **Heap gigante + swap ativo** → pausas de GC de minutos (GC toca páginas em swap)
-- **OOM Killer** elimina o processo JVM sem um único log Java
-- **ulimits inadequados** limitam threads ou file descriptors silenciosamente
-- **CPU throttling em containers** causa latências erráticas não correlacionadas com GC
-- **Transparent Huge Pages (THP)** introduz picos de latência periódicos invisíveis ao JFR
+Um serviço de autenticação passou a apresentar pausas de vários segundos, esporádicas, sem correlação com carga. A investigação começou onde investigações de pausa começam: GC logs. As pausas registradas pelo coletor eram normais — dezenas de milissegundos. O JFR não mostrava contenção. O flame graph de CPU era plano.
 
-Em 2021, uma equipe de um banco brasileiro investigou pausas de 8–15 segundos em seu serviço de autenticação. Três semanas analisando GC, JIT e locks — nada encontrado. A solução veio quando um SRE verificou `/proc/<pid>/status` e viu **major page faults** em andamento: páginas do heap estavam sendo swapadas para disco. O `swappiness=60` em servidores com 256 GB de RAM estava fazendo swap de heap Java para liberar espaço para page cache. Uma linha de configuração resolveu o problema.
+Depois de duas semanas, alguém comparou o relógio. As pausas de aplicação, medidas pelo cliente, eram muito maiores do que qualquer coisa que a JVM registrasse — e o intervalo entre "a JVM diz que a pausa acabou" e "o cliente recebe resposta" era o tempo que estava faltando. A JVM estava dizendo a verdade: ela não estava pausada por GC. Ela estava esperando o kernel devolver páginas de memória que tinham sido enviadas para swap.
+
+O ponto do módulo: **a JVM é um processo Linux**, e uma parte considerável dos incidentes de latência que chegam como "problema de GC" ou "problema de JVM" acontece em uma camada onde nenhuma ferramenta Java enxerga. Quando isso ocorre, você pode passar semanas analisando o lugar errado com ferramentas excelentes — ou trinta segundos olhando quatro arquivos em `/proc`.
 
 ### Por que isso importa
 
-Entender o OS é a diferença entre:
+**Tabela 1.7.1-1 — O que degenera sem o modelo**
 
-- Saber que "GC foi lento" vs. saber **por que** o GC foi lento (página em swap, khugepaged, NUMA miss).
-- Ver "CPU alta" no container vs. entender CPU throttling por cgroup.
-- Receber "serviço caiu sem logs" vs. verificar `dmesg | grep oom` em 30 segundos.
-
-### Impacto real em produção
-
-| Sintoma | Causa de OS | Diagnóstico |
+| Sintoma | Causa no OS | Onde olhar |
 |---|---|---|
-| GC pause de minutos (não segundos) | Heap em swap, major page faults | `/proc/<pid>/status` → VmSwap |
-| Serviço caiu sem log Java | OOM Killer enviou SIGKILL | `dmesg | grep oom` |
-| Latência errática a cada 30s | THP khugepaged fazendo compactação | `perf trace -e 'mm:*huge*'` |
-| `SocketException: Too many open files` | ulimit nofile atingido | `/proc/<pid>/limits` |
-| Latência alta sem GC, CPU 40% | CPU throttling por cgroup | `/sys/fs/cgroup/cpu.stat` |
-| Aplicação lenta só em certos hosts | NUMA: alocações cruzando sockets | `numastat -p <pid>` |
+| Pausa de aplicação muito maior que a pausa registrada pelo GC | Páginas do heap em swap; major page faults durante a coleta | `VmSwap` em `/proc/<pid>/status`; `majflt` em `/proc/<pid>/stat` |
+| Processo desaparece sem exceção, sem log, sem shutdown hook | OOM killer (do host ou do cgroup) enviou `SIGKILL` | `dmesg`, `journalctl -k`, eventos do pod |
+| Latência errática com CPU aparentemente ociosa | Throttling de CPU por cgroup | `nr_throttled` em `/sys/fs/cgroup/cpu.stat` |
+| `SocketException: Too many open files` | Limite de descritores atingido | `Max open files` em `/proc/<pid>/limits` |
+| `OutOfMemoryError: unable to create native thread` | Limite de processos/threads, não falta de heap | `Max processes` em `/proc/<pid>/limits` |
+| Desempenho diferente entre hosts idênticos | Alocação cruzando nós NUMA | `numastat -p <pid>` |
+| Container reiniciando com `-Xmx` "que cabe" | Memória fora do heap não foi orçada | `memory.current` versus `memory.max` |
 
-### Sintomas comuns de ignorar o OS
+### Sintomas comuns
 
-- Horas analisando GC logs sem encontrar a causa (causa é swap ou THP).
-- Processo Java morto sem rastro — OOM Killer age antes dos shutdown hooks.
-- Número de threads limitado por `nproc` — pool cresce até o limite e rejeita tasks.
-- Container com `-Xmx4g` em pod com limit de 4GB → OOM do container (não da JVM).
+- Horas de análise de GC log sem achar a causa — porque a causa não está no GC.
+- Processo morto sem rastro: o `SIGKILL` do OOM killer não pode ser interceptado, então não há shutdown hook, não há heap dump, não há última linha de log.
+- Um pod que sobe, funciona e reinicia sempre no mesmo horário — o horário do batch.
+- Métricas de CPU do container em 40% enquanto a aplicação se comporta como saturada.
 
 ---
 
 ## 2. Fundamentos Conceituais
 
-### Definições fundamentais
+### O modelo mental: a JVM é um inquilino
 
-**Processo Linux:** toda JVM é um processo Linux com PID, espaço de endereçamento virtual, file descriptors, e threads (lightweight processes compartilhando o mesmo PID de grupo).
+A JVM administra o heap com um cuidado extremo — gerações, regiões, barreiras. Mas ela administra **endereços virtuais**. Quem decide se um endereço virtual tem RAM física por trás, e quando essa RAM pode ser tomada de volta, é o kernel. As duas administrações são independentes, e o desalinhamento entre elas produz a classe de incidente deste módulo.
 
-**VMA (Virtual Memory Area):** região contígua no espaço de endereçamento virtual de um processo. A JVM cria VMAs para heap, metaspace, code cache, e stacks de threads via `mmap()`.
+Três consequências que decorrem imediatamente:
 
-**Page fault:** interrupção gerada quando o processo acessa um endereço virtual que não está mapeado em RAM física. Minor fault (~1µs): página alocada. Major fault (~10ms–100ms): página precisa ser lida do swap (disco).
+1. O GC pode "pausar" por muito mais tempo do que ele mesmo registra, se as páginas que ele percorre precisarem ser buscadas no disco.
+2. Reservar memória (`-Xmx`) não é o mesmo que ocupá-la, e nenhum dos dois é o mesmo que o kernel garanti-la.
+3. O kernel pode matar o processo sem negociação, e sem que o processo tenha oportunidade de reagir.
 
-**Demand paging:** política do kernel de alocar RAM física apenas quando o processo realmente acessa a memória — não na reserva virtual. `mmap()` reserva endereços, mas não aloca RAM.
+### Definições
 
-**Swap:** espaço em disco usado para armazenar páginas de memória expulsas da RAM. Acesso a página em swap causa major page fault — desastroso para latência de GC.
+**Processo e threads.** A JVM é um processo com um espaço de endereçamento. Cada thread Java corresponde a uma *task* do kernel (criada por `clone` com `CLONE_THREAD`), visível em `/proc/<pid>/task/` e em `ps -T`.
 
-**OOM Killer:** mecanismo do kernel que mata processos quando a memória física se esgota. Seleciona o processo com maior `oom_score`. Envia SIGKILL — não pode ser interceptado.
+**VMA (Virtual Memory Area).** Região contígua do espaço de endereçamento com atributos uniformes. A JVM cria VMAs por `mmap` para heap, metaspace, code cache e cada stack de thread. Visíveis em `/proc/<pid>/maps` e detalhadas em `smaps`.
 
-**CFS (Completely Fair Scheduler):** scheduler padrão do Linux. Usa red-black tree para garantir que cada processo receba CPU proporcional ao seu peso. Threads JVM são scheduled individualmente.
+**Demand paging.** RAM física é atribuída no primeiro **acesso**, não na reserva. `mmap` reserva endereços; o kernel só materializa a página quando ela é tocada.
 
-**cgroup (control group):** mecanismo do kernel para limitar recursos (CPU, memória, I/O) de grupos de processos. Containers Docker/Kubernetes usam cgroups v2.
+**Page fault.** Interrupção ao acessar um endereço virtual sem mapeamento válido em RAM.
+- **Minor fault:** a página é atribuída sem tocar o disco — o kernel pega uma página livre, zera e mapeia. Ordem de microssegundo.
+- **Major fault:** a página precisa vir do disco — swap ou arquivo mapeado. O custo é o da mídia (ver Tabela 1.7.1-4).
 
-**THP (Transparent Huge Pages):** funcionalidade do kernel que tenta agrupar páginas de 4KB em huge pages de 2MB para reduzir TLB pressure. O processo `khugepaged` faz a compactação em background — com stalls que afetam latência.
+**Swap.** Área de disco para onde o kernel move páginas anônimas sob pressão. Para a JVM é especialmente ruim: o GC percorre o heap de forma que a heurística de páginas "frias" do kernel erra sistematicamente — a página que ninguém tocou há minutos será tocada na próxima marcação.
 
-**ulimit:** limite de recursos por processo/usuário definido pelo shell ou systemd. Tipos comuns: `nofile` (file descriptors), `nproc` (threads), `stack` (stack size).
+**OOM killer.** Mecanismo do kernel que escolhe e mata um processo quando a memória se esgota. Envia `SIGKILL`. Existe em duas variedades que se comportam de forma diferente e são constantemente confundidas: o **global**, do host, e o **do cgroup**, disparado quando um grupo excede `memory.max`.
 
-### Terminologia técnica
+**cgroup v2.** A interface unificada de limitação de recursos. Containers Docker e Kubernetes a usam para CPU (`cpu.max`), memória (`memory.max`), I/O e PIDs.
 
-| Termo | Significado |
-|---|---|
-| RSS (Resident Set Size) | RAM física atualmente ocupada pelo processo |
-| VSZ (Virtual Size) | Espaço de endereçamento virtual total reservado |
-| `VmPeak` | RSS máximo histórico (high watermark) |
-| `VmSwap` | Páginas do processo atualmente em swap (deve ser 0) |
-| `MinFlt` | Contagem de minor page faults acumuladas |
-| `MajFlt` | Contagem de major page faults — cada uma custou I/O |
-| `swappiness` | Kernel param (0–100): quão agressivamente fazer swap |
-| `oom_score` | Pontuação OOM do processo (0–1000): maior = mais provável de ser morto |
-| `oom_score_adj` | Ajuste manual do OOM score (-1000 a +1000) |
-| `perf_event_paranoid` | Controla acesso a contadores de hardware pelo usuário |
-| State D | Thread em uninterruptible sleep esperando I/O — não pode ser killed |
-| `throttled_usec` | Tempo acumulado que o processo ficou throttled pelo cgroup |
+**THP (Transparent Huge Pages).** Mecanismo do kernel que promove conjuntos de páginas de 4 KB a páginas de 2 MB, reduzindo pressão sobre a TLB. Tem três modos — `always`, `madvise`, `never` — e a diferença entre eles é o centro de uma das discussões mais mal informadas da área (Seção 6).
 
-### Classificações importantes
+### Terminologia de `/proc`
 
-**Mapeamento de memória JVM:**
+**Tabela 1.7.1-2 — Campos que importam, e onde eles realmente ficam**
 
-| Região | Alocada via | Controlada por |
+| Campo | Arquivo | Significado |
 |---|---|---|
-| Java Heap | `mmap(MAP_ANON)` | `-Xms`, `-Xmx` |
-| Metaspace | `mmap()` | `-XX:MaxMetaspaceSize` |
-| Code Cache | `mmap(PROT_EXEC)` | `-XX:ReservedCodeCacheSize` |
-| Thread stacks | `mmap()` por thread | `-Xss`, `ulimit stack` |
-| Direct Buffers (NIO) | `malloc()` / `mmap()` | `-XX:MaxDirectMemorySize` |
-| JFR buffers | `mmap()` | `-XX:FlightRecorderOptions` |
+| `VmRSS` | `/proc/<pid>/status` | RAM física ocupada agora |
+| `VmHWM` | `/proc/<pid>/status` | **Pico de RSS** — a marca d'água de memória física |
+| `VmPeak` | `/proc/<pid>/status` | **Pico de memória virtual** — inclui tudo que foi reservado |
+| `VmSwap` | `/proc/<pid>/status` | Páginas do processo atualmente em swap. Deve ser `0` |
+| `Threads` | `/proc/<pid>/status` | Número de tasks |
+| `minflt` (campo 10) | `/proc/<pid>/stat` | Minor faults acumulados |
+| `majflt` (campo 12) | `/proc/<pid>/stat` | **Major faults acumulados** — cada um custou I/O |
+| `Max open files` | `/proc/<pid>/limits` | Limite de descritores |
+| `Max processes` | `/proc/<pid>/limits` | Limite de threads/processos |
+| `nr_throttled`, `throttled_usec` | `/sys/fs/cgroup/cpu.stat` | Períodos e tempo em que o cgroup foi throttled |
 
-**Total de memória JVM em produção:**
+> **Armadilha:** duas confusões custam horas de diagnóstico e aparecem em quase todo runbook copiado. A primeira: **`VmPeak` não é pico de RSS.** Ele é pico de memória *virtual*, e em uma JVM é enorme e irrelevante — o heap inteiro é reservado no startup. O pico de memória física é `VmHWM`. A segunda: **contadores de page fault não existem em `/proc/<pid>/status`.** Eles estão em `/proc/<pid>/stat`, como campos posicionais. Um `grep MajFlt /proc/<pid>/status` não retorna erro: retorna **nada** — e um script que ecoa esse nada imprime uma linha em branco que se lê como "zero major faults, tudo bem".
+
+### O orçamento de memória de uma JVM
+
+`-Xmx` é uma parcela do consumo, não o total:
+
 ```
-Total ≈ Xmx + Metaspace + CodeCache + (threads × Xss) + DirectMemory + OS overhead
-      ≈ Xmx + 300MB + 240MB + (200 × 512KB) + DirectMem + ~100MB
-      ≈ Xmx + ~1.0–1.5 GB (sem contar DirectMemory)
+Total ≈ Heap (-Xmx)
+      + Metaspace + Compressed Class Space
+      + Code Cache (ReservedCodeCacheSize, default 240 MB com tiered)
+      + Thread stacks (N_threads × ThreadStackSize, default 1 MB em Linux x86-64/aarch64)
+      + Direct/Mapped buffers (MaxDirectMemorySize)
+      + Estruturas internas do GC (remembered sets, mark bitmaps, card tables)
+      + Buffers de JFR, símbolos, JNI, malloc do runtime
 ```
+
+**Tabela 1.7.1-3 — Parcelas fora do heap, com o comando que mede cada uma**
+
+| Parcela | Ordem de grandeza típica | Como medir de verdade |
+|---|---|---|
+| Metaspace | dezenas a algumas centenas de MB | `jcmd <pid> VM.native_memory summary` |
+| Code Cache | até 240 MB reservados; ocupação bem menor | `jcmd <pid> Compiler.codecache` |
+| Thread stacks | `N × 1 MB` reservado; RSS muito menor | `jcmd <pid> VM.native_memory` e `VmRSS` |
+| Direct buffers | do tamanho que a aplicação pedir | `jcmd <pid> VM.native_memory` |
+| GC interno | 1–10% do heap, varia por coletor | `-Xlog:gc+heap+exit` |
+
+Note que a lista de reservas é maior que a de residentes: stacks e code cache reservam muito mais do que usam. Por isso a regra "some tudo" superestima, e a regra "só o `-Xmx`" subestima. **O único número confiável é o medido**: NMT ligado com `-XX:NativeMemoryTracking=summary` e `memory.current` do cgroup sob carga real. O restante são pontos de partida para o primeiro deploy.
 
 ---
 
 ## 3. Base Teórica
 
-### Modelo de memória virtual do Linux
-
-O Linux usa um modelo de memória virtual de três camadas:
+### Memória virtual e o custo de cada camada
 
 ```
-Processo                 Kernel                    Hardware
-──────────               ──────                    ─────────
-Virtual Address          Page Tables               Physical Pages
-Space (VAS)              ├── PGD (Page Global Dir) (4KB cada)
-├── VMA 1 [heap]         ├── PUD (Page Upper Dir)
-├── VMA 2 [stack]        ├── PMD (Page Middle Dir)  TLB (Translation
-├── VMA 3 [mmap]    ───→ └── PTE (Page Table Entry) Lookaside Buffer)
-└── VMA N [code]              (virtual → físico)    Cache de traduções
+Espaço virtual do processo          Kernel                     Hardware
+──────────────────────────          ──────                     ────────
+VMA [heap Java]      ─┐
+VMA [metaspace]       │      tabelas de página            TLB (cache de
+VMA [code cache]      ├───→  PGD → PUD → PMD → PTE  ───→  traduções, algumas
+VMA [stack thread 1]  │      (virtual → físico)            milhares de entradas)
+VMA [...]            ─┘                                            │
+                                                            páginas físicas
 
-Acesso a endereço virtual:
-  1. CPU consulta TLB → hit → acessa físico diretamente (~1ns)
-  2. TLB miss → kernel consulta page tables (~10ns)
-  3. Página não mapeada → page fault → kernel aloca (~1µs minor)
-  4. Página em swap → lê do disco → mapeia (~10ms–100ms major)
+Custo de um acesso, por caminho percorrido:
+  1. Acerto na TLB ............................ ~1 ns
+  2. Falta na TLB, tabelas em cache ........... ~10–30 ns (page walk)
+  3. Minor fault (página não mapeada) ......... ~1 µs
+  4. Major fault (página em swap) ............. ver Tabela 1.7.1-4
 ```
 
-**TLB thrashing:** quando o processo tem working set maior que o número de entradas do TLB (~1500 em x86), cada iteração de GC que percorre o heap causa TLB misses excessivos. Solução: huge pages (2MB) → menos entradas necessárias no TLB.
+**Tabela 1.7.1-4 — Custo de um major fault por mídia**
 
-### CFS e latência de scheduling
+| Mídia | Latência por página | 10.000 páginas |
+|---|---|---|
+| NVMe | ~50–200 µs | 0,5–2 s |
+| SSD SATA | ~100–500 µs | 1–5 s |
+| HDD | ~5–10 ms | 50–100 s |
+| Rede (swap remoto, EBS lento) | dezenas de ms | minutos |
 
-O CFS usa `vruntime` (virtual runtime) para decidir qual thread roda:
+> **Armadilha:** boa parte do material sobre swap e JVM foi escrita quando swap significava disco rotacional, e repete "10 ms por page fault" como se fosse constante universal. Em NVMe o custo é duas ordens de grandeza menor. Isso **não** torna o swap aceitável — 6.400 major faults durante uma coleta ainda são de 0,3 a 1,3 s acrescentados a uma pausa que deveria ter dezenas de milissegundos, e o efeito sobre a cauda de latência é devastador. Mas se você usar 10 ms para estimar em um host com NVMe, vai calcular uma pausa de um minuto, não encontrá-la, e descartar a hipótese certa.
 
-```
-Thread com menor vruntime → executa primeiro
+### Por que swap e GC se dão tão mal
 
-Quando a JVM tem muitas threads:
-  N threads de pool + GC threads + JIT threads + signal handlers
-  = thread starvation se N_threads >> N_cpus
+O kernel decide o que enviar para swap por aproximação de LRU: páginas não tocadas recentemente são candidatas. A hipótese por trás disso — quem não foi usado, não será usado — é razoável para a maioria dos processos e **falsa para um heap gerenciado**:
 
-Latência de scheduling:
-  Target latency (default): 6ms por scheduling period
-  Dividido por N threads rodáveis:
-  10 threads: ~0.6ms de quantum por thread
-  200 threads: ~0.03ms de quantum → frequentes context switches
+- O GC percorre o grafo de objetos vivos periodicamente, tocando páginas que a aplicação não toca há muito tempo.
+- Coletores que compactam **movem** objetos, tocando tanto a origem quanto o destino.
+- A página "fria" que o kernel escolheu enviar ao disco é exatamente a que a próxima marcação vai visitar.
 
-Context switch overhead: 1–10µs (salvar/restaurar registradores, TLB flush parcial)
-200 threads em 8 cores: 25 threads/core × 0.03ms = context switch a cada 30µs
-```
+O resultado é patológico: o kernel envia páginas do old gen para o swap, o GC as traz de volta na coleta seguinte, e a pressão de memória que causou o swap é agravada pelo próprio ato de trazê-las. Daí `vm.swappiness` baixo ser recomendação clássica para JVM — e daí, também, a recomendação mais forte: **dimensionar para que a pressão não ocorra**, porque `swappiness=1` apenas adia.
 
-**Implicação:** pools superdimensionados causam context switch overhead. O CFS não é magia — mais threads que cores significa menos CPU real por thread.
+### CFS, EEVDF e latência de escalonamento
 
-### cgroups e CPU throttling
+> **Específico de versão (kernel 6.6+):** o CFS (*Completely Fair Scheduler*), que governou o Linux por quinze anos, foi **substituído pelo EEVDF** (*Earliest Eligible Virtual Deadline First*) no kernel 6.6, de outubro de 2023. Vários dos tunables clássicos (`sched_latency_ns`, `sched_min_granularity_ns`) foram removidos ou ressignificados em favor de `sched_base_slice_ns`. Runbooks que ajustam aqueles sysctls não têm efeito em kernels modernos. O modelo mental de `vruntime` continua útil; os botões, não.
 
-Em containers (Docker/Kubernetes), CPU é limitada via cgroups:
+O que permanece verdadeiro nos dois escalonadores, e é o que importa para a JVM:
 
 ```
-cpu.max = QUOTA PERIOD
-          200000 100000  → 200ms por período de 100ms = 2 vCPUs
+O escalonador divide a CPU entre as tasks RUNNABLE.
+Existe um piso de granularidade: fatias muito pequenas seriam
+dominadas pelo custo da própria troca de contexto.
 
-Funcionamento:
-  Cada período de 100ms, o container recebe 200ms de "crédito de CPU"
-  Se o container usa mais, o kernel throttle (suspende) os processos
-  até o próximo período
+Com N tasks runnable em C núcleos:
+  cada uma recebe aproximadamente C/N da capacidade;
+  o tempo entre execuções cresce proporcionalmente a N.
 
-Throttling em JVM:
-  GC thread precisa de 50ms de CPU de uma vez
-  Container tem limite de 2 vCPUs mas GC usa 4 threads
-  → GC threads ficam throttled durante GC → pausa fica 2–3× mais longa
-
-Diagnóstico:
-  cat /sys/fs/cgroup/cpu.stat
-  # throttled_periods: 12345  ← períodos em que o container foi throttled
-  # throttled_usec:    456789  ← microssegundos acumulados de throttling
+Custo de uma troca de contexto: ~1–10 µs diretos,
+mais o custo indireto — cache e TLB frias na volta,
+que costuma ser maior que o direto.
 ```
 
-### Modelo de page fault e custo de swap em GC
+A consequência prática já apareceu no Módulo 1.5.2: um pool grande demais não só não ajuda como piora, porque adiciona pressão ao escalonador e reduz a localidade de cache de cada thread. E a consequência menos óbvia: as threads de GC e de compilação JIT competem no mesmo escalonador que as threads de aplicação. Em um host com CPU saturada, a pausa de GC aumenta porque as threads de GC **esperam para rodar**.
 
-O impacto de swap em GC pode ser calculado:
+### cgroups v2 e throttling de CPU
 
 ```
-Custo de GC com páginas em swap:
-  G1GC Minor com 1GB de young gen
-  → GC percorre ~250MB de live data (25% de 1GB)
-  → 250MB / 4KB por página = 64.000 páginas
-  → Se 10% das páginas em swap: 6.400 major page faults
-  → 6.400 × 10ms por fault = 64.000ms = 64 segundos de pausa
-  
-Medição do impacto:
-  grep MajFlt /proc/<pid>/status (antes e depois do GC)
-  Diferença × ~10ms = overhead de swap adicionado à pausa
+/sys/fs/cgroup/cpu.max  →  "200000 100000"
+                             QUOTA  PERIOD  (microssegundos)
+                             = 200 ms de CPU a cada 100 ms = 2 vCPUs
+
+Mecânica:
+  A cada período de 100 ms, o cgroup recebe 200 ms de crédito.
+  Consumiu tudo antes do fim do período? Todas as tasks são
+  suspensas até o próximo período começar.
 ```
+
+O detalhe que torna isso um problema específico de JVM: o crédito é consumido por **soma de todos os núcleos**. Uma pausa STW com 8 threads de GC em um container com quota de 2 vCPUs esgota o crédito do período em 25 ms de tempo de parede — e as threads de GC ficam suspensas até o período virar. Uma pausa que seria de 30 ms passa a ser de 100 ms ou mais, e nada no GC log explica a diferença.
+
+```bash
+cat /sys/fs/cgroup/cpu.stat
+# usage_usec 123456789
+# nr_periods 45678        ← períodos decorridos
+# nr_throttled 1234       ← períodos em que houve throttling
+# throttled_usec 5678901  ← tempo total suspenso
+```
+
+A métrica acionável é a razão `nr_throttled / nr_periods`. Valores acima de alguns por cento indicam que o dimensionamento de CPU está apertado para o padrão de rajada da aplicação — e a JVM é, por natureza, uma aplicação de rajada: GC e JIT chegam em picos.
 
 ---
 
 ## 4. Funcionamento na JVM
 
-### Como a JVM aloca memória do OS
-
-No startup, a JVM faz as seguintes chamadas ao kernel:
+### Como a JVM pega memória do kernel
 
 ```
-1. -Xms4g -Xmx8g:
-   mmap(NULL, 8GB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
-   → Reserva 8GB de espaço virtual (VMA criada)
-   → Sem RAM física alocada ainda (demand paging)
+1. Reserva (startup):
+   mmap(NULL, <Xmx>, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
+   → cria a VMA do heap com o tamanho máximo
+   → nenhuma RAM física é atribuída
+   → VmPeak sobe; VmRSS não se move
 
-2. Demand paging durante operação:
-   Primeira alocação de objeto em cada página → minor page fault
-   Kernel aloca página física de 4KB → mapeia → ~1µs
+2. Commit (conforme o heap cresce):
+   mprotect(..., PROT_READ|PROT_WRITE) na faixa que passa a ser usável
+   → ainda sem RAM física: só torna a faixa acessível
 
-3. -XX:+AlwaysPreTouch:
-   JVM escreve 0 em cada página do heap durante inicialização
-   → Todos os minor page faults acontecem no startup
-   → Operação: zero page faults durante operação real
-   → Custo: startup ~2× mais lento (proporcional ao Xms)
+3. Primeiro toque (durante a execução):
+   a aplicação aloca um objeto em uma página nunca tocada
+   → minor page fault → kernel atribui e zera uma página → ~1 µs
+   → VmRSS sobe
 
-4. GC e liberação de memória:
-   Quando GC libera memória, JVM pode chamar madvise(MADV_FREE)
-   → Kernel pode realocar as páginas para outros usos
-   → Próximo acesso: nova minor page fault
+4. Uncommit (quando o coletor devolve memória):
+   a JVM informa ao kernel que a faixa pode ser recuperada
+   → VmRSS cai; um acesso futuro àquela faixa gera novo minor fault
 ```
 
-### Como o GC interage com o OS durante uma pausa
+### `AlwaysPreTouch`: o que ele faz de verdade
 
-Durante uma pausa de GC (ex: G1 Minor GC):
-
-```
-1. GC threads iniciam STW (Stop The World):
-   → JVM usa mecanismo de safepoint via signal para parar todas as threads
-   → Internamente: escrita em polling page → todas as threads detectam e param
-
-2. GC percorre o heap (young gen):
-   → Acessa sequencialmente objetos em ~1GB de heap jovem
-   → Se páginas estão em RAM: cache hit do processador (~1ns/acesso)
-   → Se páginas estão em swap: kernel interrompe a thread GC, lê do disco
-     → 10-100ms por página de 4KB → multiplica pelo número de páginas
-
-3. GC escreve survivors no old gen:
-   → Write barriers do GC trigger card table updates
-   → Card table é um array: card_table[addr >> 9] = dirty
-   → Potencialmente: dirty page do card table → flush para RAM
-
-4. GC conclui → threads retomam:
-   → Duração total = tempo de GC + tempo de page faults
+```bash
+java -Xms8g -Xmx8g -XX:+AlwaysPreTouch -jar app.jar
 ```
 
-### JVM e o OOM Killer: interação
+Com essa flag, a JVM escreve em cada página do heap commitado durante a inicialização. O efeito é **antecipar todos os minor faults e a zeragem de páginas para o startup**, de modo que a operação normal não seja interrompida por eles.
+
+> **Armadilha:** a afirmação, muito repetida, de que `AlwaysPreTouch` "elimina major page faults" ou "protege o heap do swap" está errada — e o erro é de camada. Minor fault é atribuição de página, custa ~1 µs, e é isso que a flag antecipa. Major fault é leitura de disco, e uma página pré-tocada pode ser enviada para swap normalmente, cinco minutos depois, se houver pressão de memória. A defesa contra swap é dimensionamento, `vm.swappiness` e, no limite, páginas travadas — não pre-touch.
+>
+> O ganho real da flag é **previsibilidade**: você troca um custo difuso, distribuído pelo aquecimento e visível como jitter nas primeiras coletas, por um custo concentrado e conhecido no startup. Em serviços de longa duração isso quase sempre compensa. Em funções serverless com startup no caminho crítico, quase sempre não.
+
+O custo do startup é proporcional a `-Xms` e à quantidade de memória a zerar. Duas interações valem registro: com `-Xms` diferente de `-Xmx`, apenas a parte commitada é pré-tocada; e com THP em modo `madvise` mais `-XX:+UseTransparentHugePages`, o pre-touch percorre páginas de 2 MB em vez de 4 KB, o que o torna substancialmente mais rápido (Seção 6).
+
+### O que acontece com o OS durante uma pausa de GC
 
 ```
-O kernel calcula oom_score assim (simplificado):
+1. Início da parada:
+   a JVM sinaliza que as threads devem parar no próximo safepoint.
+   Cada thread verifica um poll de safepoint em pontos seguros
+   (retorno de método, back-edge de laço). Quando o poll indica
+   parada, a thread trapeia e estaciona.
 
-oom_score = (rss + swap_used) / total_memory × 1000
-            + adjustments (nice, cgroups, oom_score_adj)
+2. Percurso do heap:
+   as threads de GC leem o grafo de objetos vivos.
+   → páginas residentes: acesso normal, dominado por cache e TLB
+   → páginas em swap: MAJOR FAULT — a thread de GC bloqueia
+     em I/O de disco no meio da pausa
 
-Para uma JVM com 8GB de heap em servidor de 16GB:
-  oom_score ≈ (8000MB / 16000MB) × 1000 = 500
+3. Cópia e compactação:
+   objetos sobreviventes são movidos, tocando páginas de origem e destino.
+   Se o destino nunca foi tocado: minor fault por página.
 
-Com oom_score_adj = -1000:
-  oom_score efetivo = max(0, 500 - 1000) = 0 → nunca será morto
-
-Proteção recomendada para JVM:
-echo -500 > /proc/<pid>/oom_score_adj  # reduz score em 500 pontos
-# (não usar -1000 se houver outros processos críticos no host)
-
-Ordem de inicialização de proteção:
-1. Aplicar oom_score_adj assim que o PID for conhecido
-2. Configurar -XX:+ExitOnOutOfMemoryError para saída controlada antes do OOM Killer
-3. Monitorar dmesg para alertas precoces
+4. Retomada:
+   duração total = trabalho de GC + faults + tempo esperando CPU
+                   (se houver throttling ou contenção no host)
 ```
 
-### UseContainerSupport: como a JVM detecta cgroups
+> **Insight:** as três parcelas do passo 4 explicam por que o `Total time for which application threads were stopped` do GC log pode ser muito maior que a soma das fases relatadas — e por que a latência observada pelo cliente pode ser maior ainda. Cada uma tem um diagnóstico diferente: faults se veem em `majflt`, espera por CPU se vê em `nr_throttled`, e trabalho de GC se vê no próprio log. Atribuir tudo ao coletor é o erro que o Módulo 1.3.2 combate, e este módulo fornece as outras duas medidas.
 
-Com `-XX:+UseContainerSupport` (default JDK 11+):
+> **Específico de versão (JDK 10+, JEP 312):** o mecanismo de parada não é mais uma única página global protegida que todas as threads liam. Com *thread-local handshakes*, cada thread tem seu próprio poll, o que permite parar threads individualmente sem parar todas — usado por várias operações da JVM, inclusive coleta de stack trace. O modelo de "escrever em uma página faz todo mundo parar" descreve o HotSpot até o JDK 9.
 
-```
-JVM no startup lê:
-  /sys/fs/cgroup/memory.max → MaxRAM (em vez de RAM total do host)
-  /sys/fs/cgroup/cpu.max    → ActiveProcessorCount
-
-Exemplo:
-  Host: 128GB RAM, 32 cores
-  Container limit: memory=8g, cpus=4
-  
-  Sem UseContainerSupport (JDK < 11):
-    -XX:+PrintFlagsFinal → MaxHeapSize = 128GB/4 = 32GB (maior que o container!)
-    → JVM aloca além do limit → container OOM → restart imediato
-  
-  Com UseContainerSupport:
-    MaxHeapSize automático = 8GB × 0.25 = 2GB (ou usar -XX:MaxRAMPercentage=75)
-    ActiveProcessorCount = 4 (não 32)
-    → GC threads = 4 (correto), não 32 (excessivo)
-
-Verificar:
-java -XX:+PrintFlagsFinal -version | grep "MaxHeapSize\|ActiveProcessorCount"
-```
-
-### Threads JVM no scheduler Linux
+### O OOM killer, em duas variedades
 
 ```
-Cada thread Java → pthread (clone CLONE_THREAD) → lightweight process no kernel
-  Thread name visible via: ps -T -p <pid>
+Badness score (simplificado):
+  score ≈ (RSS + swap + tabelas de página) / memória disponível × 1000
+          ajustado por oom_score_adj (−1000 a +1000)
 
-Threads críticas da JVM e seus impactos em scheduling:
-
-  GC Thread#0..N:
-    Alta prioridade implícita durante STW
-    Durante GC: todas as outras threads pausadas → GC tem CPU "livre"
-    Problema: se GC usa mais threads que cores, throttling em containers
-
-  C2 CompilerThread:
-    Compila métodos em background
-    CPU high pode indicar muita recompilação (deoptimização frequente)
-    Verificar: jcmd <pid> VM.native_memory | grep "Code Heap"
-
-  ForkJoinPool (Virtual Thread scheduler):
-    N workers = N cores por default
-    Monitorate com: jcmd <pid> Thread.dump_to_file -format=json
-
-  Finalizer thread:
-    Executa finalizers de objetos GC'd
-    Se backlogged: jmap -finalizerinfo <pid>
-    Problema: finalizers atrasam liberação de recursos nativos (sockets, FDs)
+  oom_score_adj = −1000 → o processo é isento
 ```
+
+**Tabela 1.7.1-5 — Os dois OOM killers**
+
+| | OOM global (host) | OOM de cgroup |
+|---|---|---|
+| Disparo | Memória física do host esgotada | Grupo excedeu `memory.max` |
+| Escolha da vítima | Maior badness score do host | Processo dentro do grupo |
+| Registro | `dmesg` / `journalctl -k` no host | `memory.events` do cgroup; eventos do orquestrador |
+| `oom_score_adj` ajuda? | Sim | Pouco — o grupo estourou de qualquer forma |
+| Em Kubernetes | Afeta o nó inteiro | O caso comum: `OOMKilled`, exit code 137 |
+
+> **Armadilha:** ajustar `oom_score_adj` manualmente é um conselho de host bare metal aplicado indevidamente a containers. Em Kubernetes, **o kubelet define `oom_score_adj` a partir da classe de QoS do pod** (Guaranteed, Burstable, BestEffort) — escrever outro valor entra em conflito com o controlador e pode ser revertido. E, mais importante, o caso que realmente derruba pods é o OOM de cgroup, para o qual `oom_score_adj` é praticamente irrelevante: o grupo excedeu o limite e alguém dentro dele vai morrer. A defesa correta em container é orçar a memória fora do heap (Tabela 1.7.1-3), não brigar com o assassino.
+
+A defesa que funciona nos dois casos:
+
+```bash
+-XX:+ExitOnOutOfMemoryError      # sai de forma controlada antes de estourar o cgroup
+-XX:+HeapDumpOnOutOfMemoryError  # com HeapDumpPath em volume que sobreviva ao pod
+```
+
+### Detecção de container: `UseContainerSupport`
+
+> **Específico de versão:** `-XX:+UseContainerSupport` existe e é default **desde o JDK 10** (com backport para o 8u191). Em qualquer JDK moderno, a JVM lê os limites do cgroup em vez dos números do host.
+
+```
+A JVM lê no startup:
+  /sys/fs/cgroup/memory.max  →  base para MaxRAMPercentage
+  /sys/fs/cgroup/cpu.max     →  ActiveProcessorCount
+
+Consequências do ActiveProcessorCount, que costumam passar despercebidas:
+  ParallelGCThreads, ConcGCThreads, CICompilerCount,
+  ForkJoinPool.commonPool(), scheduler de virtual threads —
+  todos dimensionados a partir dele.
+```
+
+```bash
+# Confira o que a JVM enxergou de dentro do container:
+java -XX:+PrintFlagsFinal -version | grep -E "MaxHeapSize|ActiveProcessorCount|ParallelGCThreads"
+```
+
+Sem `MaxRAMPercentage` explícito, o default é **25%** do limite do container — conservador, e frequentemente o motivo de um pod de 4 GB rodar com 1 GB de heap e coletar sem parar. Elevar para 60–75% é comum; o número certo sai da Tabela 1.7.1-3 com NMT medido.
+
+### Threads da JVM no escalonador
+
+```bash
+ps -T -p <pid> -o spid,comm,pcpu --sort=-pcpu | head -20
+```
+
+**Tabela 1.7.1-6 — Threads internas e o que a CPU delas indica**
+
+| Thread | CPU alta significa | Onde investigar |
+|---|---|---|
+| `GC Thread#N` | Taxa de alocação alta ou heap apertado | GC log (Módulo 1.3.2) |
+| `C2 CompilerThread#N` | Recompilação e deoptimização frequentes | `jcmd Compiler.codecache`, `jdk.Deoptimization` |
+| `VM Thread` | Operações de VM frequentes (safepoints) | `-Xlog:safepoint` |
+| `ForkJoinPool-*-worker` | Carriers de virtual thread ou `commonPool` | Módulo 1.5.2 |
+| `Finalizer` | Backlog de finalização | Ver nota abaixo |
+
+> **Específico de versão (JDK 18+, JEP 421):** *finalization* está **deprecada para remoção** e pode ser desligada com `--finalization=disabled`. Uma thread `Finalizer` ocupada hoje é sintoma de código legado, não uma condição normal a ser tolerada: o caminho atual é `Cleaner`, `try-with-resources` e, para memória nativa, `Arena` da FFM API. Vale diagnosticar com `jcmd <pid> GC.finalizer_info` — e tratar como dívida a ser paga, não como parâmetro a ser ajustado.
 
 ---
 
 ## 5. Ferramentas e Instrumentação
 
-### Diagnóstico rápido: hierarquia de comandos
+### Hierarquia de comandos
 
 ```bash
-# ─── CPU ──────────────────────────────────────────────────
-# Uso por processo:
-top -p <pid>          # interativo
-pidstat -p <pid> 1    # por segundo, histórico
+# ─── CPU ────────────────────────────────────────────────────────
+top -H -p <pid>                    # por thread
+pidstat -t -p <pid> 1              # por thread, com histórico
+mpstat -P ALL 1 5                  # por núcleo, para ver desbalanceamento
 
-# Uso por thread:
-top -H -p <pid>       # threads como linhas
-pidstat -t -p <pid> 1 # threads com CPU time
+# ─── MEMÓRIA ────────────────────────────────────────────────────
+grep -E "VmRSS|VmHWM|VmSwap|Threads" /proc/<pid>/status
+pmap -x <pid>                      # RSS e swap por mapeamento
+free -h
 
-# CPU do sistema:
-mpstat -P ALL 1 5     # por core, 5 amostras
+# ─── PAGE FAULTS (em /proc/<pid>/stat, NÃO em status) ───────────
+awk '{print "minflt="$10"  majflt="$12}' /proc/<pid>/stat
+ps -o min_flt,maj_flt -p <pid>     # forma legível equivalente
 
-# ─── MEMÓRIA ──────────────────────────────────────────────
-# Resumo:
-free -h               # RAM total, usada, livre, cache
-cat /proc/<pid>/status | grep -E "Vm|Threads"
+# ─── SWAP ───────────────────────────────────────────────────────
+vmstat 1 10                        # colunas si/so: swap in/out por segundo
+grep VmSwap /proc/<pid>/status
 
-# Detalhe de mapeamentos:
-pmap -x <pid>         # VMAs com RSS e swap por região
-cat /proc/<pid>/smaps | grep -E "^[0-9a-f]|Rss:|Swap:"
+# ─── DESCRITORES E THREADS ──────────────────────────────────────
+ls /proc/<pid>/fd | wc -l
+grep "Max open files" /proc/<pid>/limits
+ls /proc/<pid>/task | wc -l
+grep "Max processes"  /proc/<pid>/limits
 
-# Page faults ao vivo:
-watch -n1 "grep -E 'MinFlt|MajFlt' /proc/<pid>/status"
+# ─── CONTAINER (cgroup v2) ──────────────────────────────────────
+cat /sys/fs/cgroup/cpu.max         # "QUOTA PERIOD" ou "max PERIOD"
+cat /sys/fs/cgroup/cpu.stat        # nr_periods, nr_throttled, throttled_usec
+cat /sys/fs/cgroup/memory.max
+cat /sys/fs/cgroup/memory.current
+cat /sys/fs/cgroup/memory.events   # oom, oom_kill: contadores do cgroup
 
-# ─── SWAP ─────────────────────────────────────────────────
-vmstat 1 10           # si/so = swap in/out por segundo
-cat /proc/<pid>/status | grep VmSwap
+# ─── PRESSÃO (PSI, kernel 4.20+) ────────────────────────────────
+cat /proc/pressure/memory          # some=... full=...: tempo parado por falta de RAM
+cat /proc/pressure/cpu
+cat /proc/pressure/io
 
-# ─── I/O ──────────────────────────────────────────────────
-iostat -x 1 5         # utilização de disco por device
-iotop -p <pid>        # I/O por processo em tempo real
-
-# ─── FILE DESCRIPTORS ──────────────────────────────────────
-ls /proc/<pid>/fd | wc -l          # contagem atual
-cat /proc/<pid>/limits | grep "open files"  # limite
-lsof -p <pid> | grep -c "^java"   # FDs abertos (detalhado)
-
-# ─── THREADS ──────────────────────────────────────────────
-ls /proc/<pid>/task | wc -l        # contagem de threads
-cat /proc/<pid>/limits | grep nproc  # limite de threads
-
-# ─── CONTAINER ────────────────────────────────────────────
-cat /sys/fs/cgroup/cpu.max         # limite de CPU (quota period)
-cat /sys/fs/cgroup/cpu.stat        # throttled_periods, throttled_usec
-cat /sys/fs/cgroup/memory.max      # limite de memória
-cat /sys/fs/cgroup/memory.current  # uso atual
-
-# ─── OOM KILLER ───────────────────────────────────────────
-cat /proc/<pid>/oom_score          # score atual (0-1000)
-dmesg | grep -i "oom\|killed proc" # histórico de OOM kills
-journalctl -k --since "-1h" | grep -i oom  # últimas 1h
+# ─── OOM KILLER ─────────────────────────────────────────────────
+dmesg -T | grep -iE "out of memory|killed process"
+journalctl -k --since "-1h" | grep -i oom
 ```
 
-### Script de diagnóstico JVM completo
+> **Insight:** o PSI (*Pressure Stall Information*) é a adição mais útil e menos conhecida dessa lista. Ele responde diretamente à pergunta que interessa — "quanto tempo o meu processo passou **parado** esperando memória, CPU ou I/O?" — em vez de exigir que você a infira de utilização. `some` é a fração de tempo em que ao menos uma task ficou parada; `full`, em que todas ficaram. Um `full` de memória diferente de zero é evidência direta de thrashing, e chega antes do OOM killer.
+
+### Script de diagnóstico
+
+**Listing 1.7.1-1 — `jvm-os-diag.sh`**
 
 ```bash
-#!/bin/bash
-# jvm-os-diag.sh <pid>
-PID=${1:-$(pgrep -f "java")}
-[ -z "$PID" ] && { echo "Uso: $0 <pid>"; exit 1; }
+#!/usr/bin/env bash
+# Uso: ./jvm-os-diag.sh [pid]
+set -u
+PID="${1:-$(pgrep -f 'java' | head -1)}"
+[ -z "${PID:-}" ] && { echo "uso: $0 <pid>"; exit 1; }
+[ -d "/proc/$PID" ] || { echo "processo $PID não existe"; exit 1; }
 
-echo "════════════════════════════════════════"
-echo " Diagnóstico OS para JVM — PID $PID"
-echo " $(date)"
-echo "════════════════════════════════════════"
+echo "=== Diagnóstico OS para JVM — PID $PID — $(date -Is) ==="
 
-echo ""
-echo "── Processo ─────────────────────────────"
-ps -p $PID -o pid,ppid,pcpu,pmem,rss,vsz,comm --no-headers 2>/dev/null \
-    || echo "Processo $PID não encontrado"
+echo "--- Processo ---"
+ps -p "$PID" -o pid,ppid,pcpu,pmem,rss,vsz,nlwp,etime,comm --no-headers
 
-echo ""
-echo "── Memória ──────────────────────────────"
-grep -E "VmPeak|VmRSS|VmSwap|Threads" /proc/$PID/status 2>/dev/null
+echo "--- Memória ---"
+grep -E "^(VmRSS|VmHWM|VmPeak|VmSwap|Threads):" "/proc/$PID/status"
 
-echo ""
-echo "── Page Faults ──────────────────────────"
-grep -E "MinFlt|MajFlt" /proc/$PID/status 2>/dev/null
+echo "--- Page faults (acumulados desde o início) ---"
+awk '{printf "  minor=%s  major=%s\n", $10, $12}' "/proc/$PID/stat"
 
-echo ""
-echo "── File Descriptors ─────────────────────"
-FD_COUNT=$(ls /proc/$PID/fd 2>/dev/null | wc -l)
-FD_LIMIT=$(awk '/open files/{print $4}' /proc/$PID/limits 2>/dev/null)
-echo "  Atual: $FD_COUNT / Limite: $FD_LIMIT"
-[ "$FD_COUNT" -gt $((FD_LIMIT * 80 / 100)) ] && echo "  ⚠️  ALERTA: >80% do limite de FDs"
+echo "--- Descritores ---"
+FD_COUNT=$(ls "/proc/$PID/fd" 2>/dev/null | wc -l)
+FD_LIMIT=$(awk '/^Max open files/{print $4}' "/proc/$PID/limits")
+echo "  abertos=$FD_COUNT  limite=$FD_LIMIT"
+if [[ "$FD_LIMIT" =~ ^[0-9]+$ ]] && (( FD_COUNT > FD_LIMIT * 80 / 100 )); then
+    echo "  ALERTA: acima de 80% do limite de descritores"
+fi
 
-echo ""
-echo "── OOM Score ────────────────────────────"
-echo "  Score: $(cat /proc/$PID/oom_score 2>/dev/null)"
-echo "  Adj:   $(cat /proc/$PID/oom_score_adj 2>/dev/null)"
+echo "--- Threads ---"
+TH_COUNT=$(ls "/proc/$PID/task" | wc -l)
+TH_LIMIT=$(awk '/^Max processes/{print $3}' "/proc/$PID/limits")
+echo "  threads=$TH_COUNT  limite=$TH_LIMIT"
 
-echo ""
-echo "── Container CPU (se aplicável) ─────────"
+echo "--- cgroup v2 ---"
 if [ -f /sys/fs/cgroup/cpu.max ]; then
-    CPU_MAX=$(cat /sys/fs/cgroup/cpu.max)
-    THROTTLED=$(grep throttled_usec /sys/fs/cgroup/cpu.stat 2>/dev/null | awk '{print $2}')
-    echo "  CPU limit: $CPU_MAX"
-    echo "  Throttled: ${THROTTLED:-0} µs"
+    echo "  cpu.max: $(cat /sys/fs/cgroup/cpu.max)"
+    awk '/^nr_periods|^nr_throttled|^throttled_usec/{printf "  %s: %s\n", $1, $2}' \
+        /sys/fs/cgroup/cpu.stat
 fi
-
-echo ""
-echo "── Memória Container ────────────────────"
 if [ -f /sys/fs/cgroup/memory.max ]; then
-    MEM_MAX=$(cat /sys/fs/cgroup/memory.max)
-    MEM_CUR=$(cat /sys/fs/cgroup/memory.current 2>/dev/null)
-    echo "  Limit:   $MEM_MAX bytes"
-    echo "  Current: $MEM_CUR bytes"
+    echo "  memory.max:     $(cat /sys/fs/cgroup/memory.max)"
+    echo "  memory.current: $(cat /sys/fs/cgroup/memory.current)"
+    [ -f /sys/fs/cgroup/memory.events ] && \
+        awk '/^oom/{printf "  memory.events %s: %s\n", $1, $2}' /sys/fs/cgroup/memory.events
 fi
 
-echo ""
-echo "── OOM Killer histórico ─────────────────"
-dmesg 2>/dev/null | grep -i "kill\|oom" | tail -5 || echo "  (sem permissão ou sem eventos)"
+echo "--- Pressão (PSI) ---"
+for r in cpu memory io; do
+    [ -f "/proc/pressure/$r" ] && echo "  $r: $(head -1 "/proc/pressure/$r")"
+done
+
+echo "--- THP ---"
+[ -f /sys/kernel/mm/transparent_hugepage/enabled ] && \
+    echo "  enabled: $(cat /sys/kernel/mm/transparent_hugepage/enabled)" && \
+    echo "  defrag:  $(cat /sys/kernel/mm/transparent_hugepage/defrag)"
+grep -E "^(AnonHugePages|THP_enabled)" "/proc/$PID/status" 2>/dev/null
+
+echo "--- OOM recente ---"
+dmesg -T 2>/dev/null | grep -iE "out of memory|killed process" | tail -5 \
+    || echo "  (sem permissão para ler dmesg ou nenhum evento)"
 ```
 
-### vmstat: detectar swap em tempo real
+### Lendo `vmstat`
 
 ```bash
-vmstat 2 10
-# Colunas críticas:
-#
-# r  = processos em run queue (> N_cores = saturado)
-# b  = processos em uninterruptible sleep (I/O)
-# swpd = KB em swap (deve ser 0 para JVM)
-# si = KB/s sendo lidos do swap (major page faults)
-# so = KB/s sendo escritos para swap
-# cs = context switches/s (>10k/s indica thread contention)
-# us = % CPU em user space
-# sy = % CPU em kernel (>10% com JVM = syscall overhead)
-# id = % CPU idle
-# wa = % CPU aguardando I/O (>5% com JVM = problema de disco)
+vmstat 2 30
 ```
+
+| Coluna | Significado | Como interpretar com JVM |
+|---|---|---|
+| `r` | Tasks na fila de execução | Persistentemente acima do número de núcleos: CPU saturada |
+| `b` | Tasks em sono ininterrupto | Diferente de zero de forma sustentada: espera por I/O |
+| `swpd` | KB em swap | Deve ser 0 para JVM de baixa latência |
+| `si` / `so` | KB/s entrando/saindo de swap | **Qualquer valor sustentado é o problema**, independente da magnitude |
+| `cs` | Trocas de contexto por segundo | Normalize por núcleo e por requisição antes de julgar |
+| `wa` | CPU esperando I/O | Relevante se a aplicação não faz I/O de disco — sugere swap |
+
+> **Armadilha:** limiares absolutos do tipo "`cs` acima de 10 mil por segundo indica contenção" circulam bastante e não significam nada sem contexto. Dez mil trocas por segundo em 64 núcleos atendendo 50 mil requisições é ruído; em 2 núcleos atendendo 100 requisições é patologia. Normalize sempre — por núcleo e por unidade de trabalho — e compare com o **baseline da própria aplicação**, que é a única referência que vale.
 
 ---
 
 ## 6. Metodologia Prática
 
-### Processo de diagnóstico de problema relacionado ao OS
+### Do sintoma à camada certa
 
 ```
-1. IDENTIFICAR o sintoma
-   ├── Pausas longas de GC → verificar swap (VmSwap, si/so em vmstat)
-   ├── Serviço caiu sem log → verificar OOM Killer (dmesg | grep oom)
-   ├── Latência errática sem correlação GC → verificar THP, CPU throttling
-   ├── SocketException → verificar FD limit (/proc/<pid>/limits)
-   └── Threads sendo rejeitadas → verificar nproc limit
+1. SEPARAR as camadas antes de investigar
+   ├── A JVM registra a pausa? .......... GC/JIT → Módulos 1.3.x e 1.4.x
+   ├── A JVM NÃO registra? .............. OS: swap, throttling, escalonamento
+   └── O processo morreu sem log? ....... OS: OOM killer (qual dos dois?)
 
-2. COLETAR evidências do OS
-   ├── /proc/<pid>/status → memória, page faults, threads
-   ├── dmesg últimas 2h → OOM, hardware errors
-   ├── vmstat 1 60 → swap, context switches, CPU wait
-   └── /sys/fs/cgroup/cpu.stat → throttling (se container)
+2. COLETAR o mínimo suficiente (dois minutos de trabalho)
+   ├── grep -E "VmRSS|VmHWM|VmSwap" /proc/<pid>/status
+   ├── awk '{print $10, $12}' /proc/<pid>/stat        (antes e depois)
+   ├── cat /sys/fs/cgroup/cpu.stat  e  memory.events
+   ├── cat /proc/pressure/{cpu,memory,io}
+   └── dmesg -T | grep -i "killed process"
 
-3. CORRELACIONAR com evidências da JVM
-   ├── GC logs: timestamp de pausa longa vs. timestamp de major fault
-   ├── JFR: eventos de I/O durante GC pause
-   └── Thread dump: threads em estado D (uninterruptible I/O)
+3. CORRELACIONAR no tempo
+   ├── delta de majflt durante a pausa longa × duração da pausa
+   ├── nr_throttled versus a janela do incidente
+   └── pausa do GC log × pausa observada pelo cliente
 
-4. REMEDIAR
-   ├── Swap → swappiness=10, AlwaysPreTouch, ajustar Xmx
-   ├── THP → echo never > /sys/kernel/mm/transparent_hugepage/enabled
-   ├── OOM Killer → oom_score_adj, ExitOnOutOfMemoryError
-   ├── FD limit → ulimit, LimitNOFILE em systemd
-   └── CPU throttling → aumentar cpu limit no Kubernetes
+4. REMEDIAR na camada em que o problema está
+   ├── Swap ................ dimensionar; vm.swappiness=1; conferir memory.max
+   ├── Throttling .......... ver as quatro opções abaixo
+   ├── OOM de cgroup ....... orçar memória fora do heap; ExitOnOutOfMemoryError
+   ├── Descritores/threads . LimitNOFILE / LimitNPROC no systemd
+   └── THP ................. madvise + UseTransparentHugePages (ver adiante)
 
-5. PREVENIR com configuração permanente
-   └── Adicionar ao startup script / systemd / Helm values
+5. PERSISTIR
+   └── sysctl.d, unidade systemd, values do Helm — nunca só no shell
 ```
 
-### Configuração de OS recomendada para JVM em produção
+### Throttling: quatro respostas, não uma
+
+Aumentar o limite de CPU é a resposta óbvia e frequentemente a pior. As quatro opções, em ordem de custo:
+
+1. **Dimensionar as threads internas para a quota.** A JVM já usa `ActiveProcessorCount`, mas a ergonomia é generosa: em quota de 2 vCPUs, `ParallelGCThreads` e `CICompilerCount` ainda podem consumir o crédito do período em rajada. Ajustar `-XX:ParallelGCThreads` explicitamente costuma reduzir throttling sem custo nenhum de infraestrutura.
+2. **Aumentar o *period*, não a quota.** Um `cpu.max` de `"200000 100000"` e outro de `"400000 200000"` dão a mesma média, mas o segundo tolera rajadas duas vezes maiores sem suspender. Rajada é o padrão natural de GC e JIT.
+3. **Aumentar a quota.** Funciona, custa dinheiro e não corrige a causa se a causa for a ergonomia do item 1.
+4. **Remover o CPU limit, mantendo requests.** Prática comum em plataformas de latência sensível justamente por causa deste módulo: sem limit não há throttling, e a competição entre pods é mediada por *shares*. Exige um cluster com folga e boa vizinhança — é decisão de plataforma, não de serviço.
+
+### THP: o trade-off que a recomendação universal esconde
+
+> **Armadilha:** "desabilite THP em qualquer servidor com JVM" é a recomendação mais repetida — e mais desatualizada — desta área. Ela nasceu do modo **`always`** com defrag síncrono, em que o kernel tentava compactar memória no caminho da falta de página, produzindo *stalls* de dezenas de milissegundos em momentos imprevisíveis. Esse comportamento é real e é ruim. Mas ele não é "THP": é um dos três modos.
+
+**Tabela 1.7.1-7 — Modos de THP e a JVM**
+
+| Configuração | Comportamento | Adequação |
+|---|---|---|
+| `enabled=always`, `defrag=always` | O kernel promove tudo e compacta sincronamente | Ruim para latência: é a origem da má fama |
+| `enabled=always`, `defrag=defer` ou `madvise` | Promove tudo, compacta em segundo plano | Aceitável; ainda promove memória que não se beneficia |
+| `enabled=madvise`, `defrag=madvise` **+ `-XX:+UseTransparentHugePages`** | Só quem pede recebe. A JVM pede para o heap | **A combinação recomendada** para heaps grandes |
+| `enabled=never` | Sem huge pages transparentes | Defensável em latência ultrabaixa; abre mão do ganho de TLB |
+
+O ganho de páginas de 2 MB é real: um heap de 8 GB precisa de dois milhões de entradas de TLB com páginas de 4 KB, contra quatro mil com 2 MB. Como a TLB tem alguns milhares de entradas, a diferença aparece na marcação de GC, que é justamente o percurso de memória mais desfavorável que existe. Somado ao `AlwaysPreTouch`, o pre-touch fica mais rápido porque percorre páginas 512 vezes maiores.
 
 ```bash
-#!/bin/bash
-# jvm-os-hardening.sh — aplicar antes de iniciar JVM em produção
+# Host (persistir em /etc/systemd/system/ ou no boot, não só no shell):
+echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+echo madvise > /sys/kernel/mm/transparent_hugepage/defrag
 
-# 1. Desabilitar THP (Transparent Huge Pages):
-echo never > /sys/kernel/mm/transparent_hugepage/enabled
-echo never > /sys/kernel/mm/transparent_hugepage/defrag
+# JVM:
+java -Xms8g -Xmx8g -XX:+UseTransparentHugePages -XX:+AlwaysPreTouch -jar app.jar
 
-# 2. Swappiness baixo (preferência por manter heap em RAM):
-echo 10 > /proc/sys/vm/swappiness
-# Para containers com memory limit definido: echo 0
-
-# 3. Aumentar limite de file descriptors do usuário atual:
-ulimit -n 65536
-ulimit -u 65536   # threads/processes
-
-# 4. Verificar NUMA topology:
-numactl --hardware 2>/dev/null | head -10
-
-# 5. Desabilitar NUMA auto-balancing se não gerenciado explicitamente:
-echo 0 > /proc/sys/kernel/numa_balancing
-
-echo "OS configurado para JVM em produção."
-echo "Configurações que requerem systemd (persistir):"
-echo "  LimitNOFILE=65536 em /etc/systemd/system/app.service"
-echo "  vm.swappiness=10 em /etc/sysctl.d/99-jvm.conf"
-echo "  transparent_hugepage=never em /etc/rc.local"
+# Confirmar que o heap está efetivamente em huge pages:
+grep AnonHugePages /proc/<pid>/status
+grep -E "AnonHugePages|Rss" /proc/<pid>/smaps | head -20
 ```
 
-### Flags JVM para integração correta com o OS
+A decisão continua sendo um trade-off e depende do seu SLO. O que não é defensável é aplicar `never` sem saber qual dos três modos estava configurado, nem medir o efeito.
+
+### Configuração de partida
 
 ```bash
-# Configuração completa recomendada para produção:
+# Kernel (persistir em /etc/sysctl.d/99-jvm.conf):
+vm.swappiness = 1            # 0 desabilita completamente e pode antecipar o OOM killer
+vm.max_map_count = 262144    # heaps grandes e muitos mapeamentos
+
+# Limites (unidade systemd — ulimit no shell não persiste):
+# [Service]
+# LimitNOFILE=65536
+# LimitNPROC=65536
+
+# JVM:
 java \
   -Xms4g -Xmx4g \
-  -XX:+AlwaysPreTouch \            # pre-fault heap no startup → sem major faults em operação
-  -XX:+UseContainerSupport \       # detectar limits de cgroup (default JDK 11+)
-  -XX:MaxRAMPercentage=75 \        # heap = 75% do container memory limit
-  -XX:+ExitOnOutOfMemoryError \    # saída controlada antes do OOM Killer
-  -XX:+HeapDumpOnOutOfMemoryError \ # dump para análise post-mortem
-  -XX:HeapDumpPath=/var/dumps/ \
-  -XX:NativeMemoryTracking=summary \ # rastrear memória nativa
+  -XX:MaxRAMPercentage=75 \
+  -XX:+AlwaysPreTouch \
+  -XX:+UseTransparentHugePages \
+  -XX:+ExitOnOutOfMemoryError \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/dumps/ \
+  -XX:NativeMemoryTracking=summary \
   -Xlog:gc*:file=/var/log/gc.log:time,uptime,pid:filecount=5,filesize=50m \
   -jar app.jar
 ```
+
+Cada linha tem justificativa neste módulo, e nenhuma é universal: `AlwaysPreTouch` penaliza startup, `UseTransparentHugePages` exige o modo `madvise` no host, e `MaxRAMPercentage=75` só é seguro depois de você orçar o que está fora do heap com NMT.
 
 ---
 
 ## 7. Hands-on / Laboratório
 
-### Setup
+### Objetivo
 
-```bash
-# Requisitos: Linux (ou WSL2), JDK 21+, root ou sudo para algumas flags
-java -version
-uname -r  # kernel 5.4+ para cgroups v2 completo
+Observar, com os seus números, três coisas que nenhuma ferramenta Java mostra: o efeito do pre-touch sobre os minor faults, o custo de um major fault sob pressão de memória, e o throttling de CPU em um cgroup.
+
+### Ambiente
+
+```
+JDK:      OpenJDK 25 (Temurin 25 ou equivalente)
+Build:    Maven 3.9+
+SO:       Linux com cgroups v2 (kernel 5.8+ recomendado; verifique com
+          `stat -fc %T /sys/fs/cgroup` → deve retornar cgroup2fs).
+          WSL2 funciona para as Partes 1 e 2; a Parte 3 exige systemd
+          ou cgroups delegados.
+CPU:      mínimo 4 núcleos
+RAM:      mínimo 4 GB disponíveis
+Extras:   stress-ng, sysstat (para pidstat/mpstat)
+Tempo:    ~10 min de execução + 60 min de análise
 ```
 
-### Exercício 1: Script de monitoramento ao vivo
+Reaproveite o `pom.xml` do laboratório 1.1.1 e crie os arquivos abaixo em `src/main/java/lab/`.
 
-```bash
-#!/bin/bash
-# monitor-jvm-os.sh <pid>
-PID=$1
+### Parte 1 — Pre-touch e minor faults
 
-echo "Monitorando JVM PID $PID (Ctrl+C para parar)"
-echo "Timestamp            | CPU%  | RSS MB | SwapMB | MajFlt  | FDs"
-echo "─────────────────────────────────────────────────────────────────"
-
-PREV_MAJFLT=0
-while kill -0 $PID 2>/dev/null; do
-    CPU=$(ps -p $PID -o pcpu --no-headers 2>/dev/null | tr -d ' ')
-    RSS=$(grep VmRSS /proc/$PID/status 2>/dev/null | awk '{printf "%.0f", $2/1024}')
-    SWAP=$(grep VmSwap /proc/$PID/status 2>/dev/null | awk '{printf "%.0f", $2/1024}')
-    MAJFLT=$(grep MajFlt /proc/$PID/status 2>/dev/null | awk '{print $2}')
-    FDS=$(ls /proc/$PID/fd 2>/dev/null | wc -l)
-    DELTA_MAJFLT=$((MAJFLT - PREV_MAJFLT))
-    PREV_MAJFLT=$MAJFLT
-
-    # Alertas inline
-    ALERT=""
-    [ "${SWAP:-0}" -gt 0 ] && ALERT="⚠️ SWAP!"
-    [ "$DELTA_MAJFLT" -gt 10 ] && ALERT="$ALERT ⚠️ MAJOR FAULTS!"
-
-    printf "%s | %5s | %6s | %6s | %7s | %4s %s\n" \
-        "$(date '+%Y-%m-%d %H:%M:%S')" \
-        "$CPU" "$RSS" "$SWAP" "$DELTA_MAJFLT" "$FDS" "$ALERT"
-
-    sleep 3
-done
-echo "Processo $PID encerrou."
-```
-
-```bash
-# Iniciar JVM alvo e monitor:
-java -Xms512m -Xmx512m -XX:+AlwaysPreTouch -jar app.jar &
-APP_PID=$!
-./monitor-jvm-os.sh $APP_PID
-```
-
-### Exercício 2: Demonstrar impacto do AlwaysPreTouch
-
-```bash
-#!/bin/bash
-# Comparar startup sem vs com AlwaysPreTouch:
-
-echo "=== SEM AlwaysPreTouch ==="
-time java -Xms2g -Xmx2g \
-     -cp target/app.jar \
-     com.example.StartupBenchmark
-# Observar: startup rápido, mas major faults durante operação
-
-echo ""
-echo "=== COM AlwaysPreTouch ==="
-time java -Xms2g -Xmx2g -XX:+AlwaysPreTouch \
-     -cp target/app.jar \
-     com.example.StartupBenchmark
-# Observar: startup mais lento, mas zero major faults durante operação
-
-# Comparar major faults durante carga:
-# cat /proc/<pid>/status | grep MajFlt  (antes)
-# ... aplicar carga ...
-# cat /proc/<pid>/status | grep MajFlt  (depois) → deve ser 0 com AlwaysPreTouch
-```
-
-### Exercício 3: Demonstrar esgotamento de file descriptors
+**Listing 1.7.1-2 — `src/main/java/lab/HeapToucher.java`**
 
 ```java
-// FDExhaustionDemo.java — demonstra o que acontece quando FDs se esgotam
 package lab;
 
-import java.net.*;
-import java.util.*;
+import java.util.Random;
 
-public class FDExhaustionDemo {
+/** Aloca e retém um grafo de objetos, tocando o heap de forma
+ *  parecida com uma aplicação real em aquecimento. */
+public class HeapToucher {
+
     public static void main(String[] args) throws Exception {
-        List<ServerSocket> sockets = new ArrayList<>();
-        System.out.println("FD limit: " +
-            new java.io.File("/proc/self/fd").list().length);
+        int mb = args.length > 0 ? Integer.parseInt(args[0]) : 512;
+        System.out.printf("startup até main: %d ms%n",
+            java.lang.management.ManagementFactory.getRuntimeMXBean().getUptime());
 
-        try {
-            for (int i = 0; i < 10_000; i++) {
-                sockets.add(new ServerSocket(0));  // porta aleatória
-                if (i % 100 == 0) {
-                    int fds = new java.io.File("/proc/self/fd").list().length;
-                    System.out.printf("ServerSockets: %d, FDs usados: ~%d%n", i, fds);
-                }
-            }
-        } catch (SocketException e) {
-            System.out.println("\nErro após " + sockets.size() + " sockets:");
-            System.out.println(e.getMessage());
-            System.out.println("\nFDs em uso: " +
-                new java.io.File("/proc/self/fd").list().length);
-        } finally {
-            // Fechar tudo:
-            for (ServerSocket s : sockets) { try { s.close(); } catch (Exception ignored) {} }
+        byte[][] retido = new byte[mb][];
+        Random rnd = new Random(42);
+        long t0 = System.nanoTime();
+        for (int i = 0; i < mb; i++) {
+            retido[i] = new byte[1024 * 1024];
+            retido[i][rnd.nextInt(retido[i].length)] = 1;   // garante o toque
         }
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        System.out.printf("alocou e tocou %d MB em %d ms%n", mb, ms);
+
+        // Mantém o processo vivo para inspeção de /proc
+        System.out.println("pid=" + ProcessHandle.current().pid() + " — Enter para sair");
+        System.in.read();
+        System.out.println(retido.length);   // impede eliminação
     }
 }
 ```
 
 ```bash
-# Executar com limite normal:
-java -cp target/lab.jar lab.FDExhaustionDemo
+mvn -q clean package
 
-# Executar com limite baixo para forçar erro:
-(ulimit -n 128; java -cp target/lab.jar lab.FDExhaustionDemo)
-# Deve lançar: java.net.SocketException: Too many open files
+# Sem pre-touch:
+java -Xms1g -Xmx1g -cp target/benchmarks.jar lab.HeapToucher 512 &
+PID=$!; sleep 2
+awk '{print "minor="$10"  major="$12}' /proc/$PID/stat
+
+# Com pre-touch (execute em outro terminal, mesmo procedimento):
+java -Xms1g -Xmx1g -XX:+AlwaysPreTouch -cp target/benchmarks.jar lab.HeapToucher 512 &
 ```
 
-### Exercício 4: Detectar THP e CPU throttling
+> **Medido:** os números são os que **você** vai obter. O que observar: com `AlwaysPreTouch`, o tempo de startup até `main` cresce visivelmente e o contador de **minor** faults já está alto **antes** de qualquer alocação da aplicação; sem a flag, o startup é rápido e os minor faults crescem durante o laço de alocação. Em ambos os casos, `major` deve permanecer **zero** — porque não há pressão de memória, e é exatamente esse o ponto: pre-touch atua sobre minor faults, não sobre major.
+
+### Parte 2 — O custo real de um major fault
 
 ```bash
-# Verificar status do THP:
-cat /sys/kernel/mm/transparent_hugepage/enabled
-# [always] madvise never  → 'always' está ativo (problema para JVM)
-# always madvise [never]  → OK para produção
+# Terminal 1 — aplicação com heap grande em relação à RAM disponível:
+java -Xms2g -Xmx2g -XX:+AlwaysPreTouch -Xlog:gc:file=/tmp/gc.log:time,uptime \
+     -cp target/benchmarks.jar lab.HeapToucher 1500 &
+PID=$!
 
-# Se THP está ativo, desabilitar e verificar impacto em latência:
-sudo sh -c 'echo never > /sys/kernel/mm/transparent_hugepage/enabled'
-sudo sh -c 'echo never > /sys/kernel/mm/transparent_hugepage/defrag'
+# Terminal 2 — antes da pressão:
+awk '{print "major="$12}' /proc/$PID/stat
+grep VmSwap /proc/$PID/status
+cat /proc/pressure/memory
 
-# Verificar CPU throttling em container (se aplicável):
-cat /sys/fs/cgroup/cpu.stat
-# throttled_periods → quantos períodos foram throttled
-# throttled_usec    → tempo total throttled
+# Terminal 3 — provoca pressão (ajuste o valor à sua RAM livre):
+stress-ng --vm 2 --vm-bytes 75% --timeout 60s
 
-# Simular container throttling com cgexec (requer cgroups v1 ou cgcreate):
-cgcreate -g cpu:/jvm-test
-echo "50000 100000" > /sys/fs/cgroup/cpu/jvm-test/cpu.cfs_quota_us
-# = 0.5 vCPU
-cgexec -g cpu:/jvm-test java -jar app.jar &
-# Observar latência maior e throttled_usec crescendo
+# Terminal 2 — durante e depois:
+watch -n1 'awk "{print \"major=\"\$12}" /proc/'$PID'/stat; \
+           grep VmSwap /proc/'$PID'/status; \
+           head -1 /proc/pressure/memory'
 ```
+
+> **Medido:** o que observar, com os seus números: `VmSwap` deixa de ser zero, o contador de **major** faults começa a crescer, e a linha `full` de `/proc/pressure/memory` deixa de ser zero. Correlacione com `/tmp/gc.log`: as pausas registradas durante a janela de pressão devem ser visivelmente maiores que as anteriores. Calcule `delta_majflt × latência_da_sua_mídia` (Tabela 1.7.1-4) e compare com o acréscimo observado na pausa — a ordem de grandeza deve bater. Se não bater, você descobriu algo sobre a sua mídia de swap, e essa é a lição.
+
+### Parte 3 — Throttling de CPU
+
+```bash
+# Cria um escopo com quota de 0,5 vCPU (cgroups v2, via systemd):
+systemd-run --user --scope -p CPUQuota=50% \
+    java -Xms512m -Xmx512m -XX:+UseParallelGC \
+         -Xlog:gc:file=/tmp/gc-throttled.log:time,uptime \
+         -cp target/benchmarks.jar lab.HeapToucher 400
+
+# Em outro terminal, localize o cgroup do processo e observe:
+CG=$(awk -F: '{print $3}' /proc/<pid>/cgroup | head -1)
+watch -n1 "grep -E 'nr_periods|nr_throttled|throttled_usec' /sys/fs/cgroup$CG/cpu.stat"
+
+# Compare com a execução sem quota:
+java -Xms512m -Xmx512m -XX:+UseParallelGC \
+     -Xlog:gc:file=/tmp/gc-normal.log:time,uptime \
+     -cp target/benchmarks.jar lab.HeapToucher 400
+```
+
+> **Medido:** compare as pausas de GC nos dois logs e a razão `nr_throttled / nr_periods` no caso limitado. O efeito a observar é que **as pausas de GC crescem sem que nada tenha mudado no coletor, no heap ou na taxa de alocação** — a diferença inteira está no fato de as threads de GC serem suspensas no meio da coleta. Se `nr_throttled` for zero, aumente a carga (mais MB) ou reduza a quota até o efeito aparecer.
 
 ### Critério de sucesso
 
-- Monitor mostra `VmSwap=0` e `DELTA_MAJFLT=0` durante operação normal com `AlwaysPreTouch`.
-- Com pressão de memória (`stress-ng`), `VmSwap` sobe e `DELTA_MAJFLT` aumenta.
-- `FDExhaustionDemo` com `ulimit -n 128` lança `SocketException: Too many open files` antes de 200 sockets.
-- THP status corretamente verificado e alterado.
+- [ ] Você consegue mostrar, com números seus, que `AlwaysPreTouch` desloca **minor** faults para o startup e não altera **major** faults.
+- [ ] Sob pressão de `stress-ng`, `VmSwap` e o contador de major faults crescem, e o `full` de `/proc/pressure/memory` deixa de ser zero.
+- [ ] O acréscimo nas pausas de GC durante a pressão é da mesma ordem de grandeza que `delta_majflt × latência da mídia`.
+- [ ] Com `CPUQuota=50%`, `nr_throttled` é diferente de zero e as pausas de GC são maiores que na execução sem quota.
+- [ ] Você consegue explicar, para cada um dos três experimentos, por que o GC log sozinho não permitiria chegar ao diagnóstico.
 
 ---
 
 ## 8. Casos Reais
 
-### Caso 1 — "THP causando picos de 50ms sem GC"
+> **Casos compostos para fins didáticos, baseados em padrões recorrentes.** Os números são ilustrativos da forma do problema, não medições colhidas.
 
-**Sistema:** serviço de cache de dados. Java 17. Servidor bare metal.
+### Caso 1 — Picos periódicos que o JFR não via
 
-**Sintoma:** picos de latência de 40–60ms exatamente a cada ~30 segundos. GC logs mostravam zero GC durante os picos. JFR não mostrava locks ou I/O.
+**Sintoma.** Um serviço de cache em bare metal apresentava picos de latência de algumas dezenas de milissegundos, em intervalo regular. GC logs limpos na janela dos picos; JFR sem contenção de lock nem I/O; flame graph de CPU sem hotspot.
 
-**Diagnóstico:**
-```bash
-# Instalar perf e rastrear eventos de huge pages:
-sudo perf trace -e 'mm:*huge*' -p <pid> 2>&1 | head -20
-# Saída: mm:khugepaged_scan_pmd: ... ← consolidação acontecendo
-# Timestamp correlacionado exatamente com os picos de latência
+**Primeira hipótese, errada.** Atribuíram a um job de manutenção da aplicação, por causa da periodicidade. Desligaram o job. Os picos continuaram, no mesmo intervalo.
 
-# Confirmar:
-cat /sys/kernel/mm/transparent_hugepage/enabled
-# [always] madvise never  ← THP ativo globalmente
-```
+**O que a evidência mostrou.** A regularidade era a pista mais forte, e ela apontava para fora do processo. `cat /sys/kernel/mm/transparent_hugepage/enabled` retornou `[always] madvise never`, e `defrag` também estava em `always`. O rastreamento de eventos de kernel relacionados a huge pages mostrou atividade de compactação coincidindo com os picos.
 
-**Root cause:** `khugepaged` tentava consolidar páginas do heap Java de 4KB em huge pages de 2MB a cada ciclo. Durante a consolidação, acessos à memória naquela região bloqueavam brevemente. Heap Java de 8GB → múltiplas consolidações simultâneas → pico de 50ms.
+**Causa raiz.** Com `defrag=always`, a compactação de memória para formar huge pages acontecia de forma **síncrona** no caminho da falta de página. A thread que sofria a falta ficava parada enquanto o kernel reorganizava memória física.
 
-**Solução:**
-```bash
-echo never > /sys/kernel/mm/transparent_hugepage/enabled
-echo never > /sys/kernel/mm/transparent_hugepage/defrag
-```
+**Correção.** Mudança para `madvise` nos dois arquivos e `-XX:+UseTransparentHugePages` na JVM — de modo que o heap continuasse recebendo páginas de 2 MB, com o benefício de TLB, sem que o kernel promovesse memória alheia de forma síncrona.
 
-Picos desapareceram completamente. p99 caiu de 78ms para 12ms.
+**Lição metodológica.** Duas. Primeira: **periodicidade regular sem correlação com carga é assinatura de causa externa ao processo** — kernel, hypervisor, vizinho no host. Segunda, e mais cara: a correção fácil seria `never`, e teria funcionado. Também teria abandonado o ganho de TLB em um serviço com heap grande, sem que ninguém medisse o que foi perdido. "Funcionou" e "foi a melhor escolha" não são a mesma coisa.
 
----
+### Caso 2 — O pod que reiniciava no horário do batch
 
-### Caso 2 — "OOM Killer silencioso: serviço caía todo dia às 3h"
+**Sintoma.** Uma API em Kubernetes reiniciava uma vez por dia, sempre na mesma faixa de horário, sem stack trace e sem última linha de log. A equipe procurava por deadlock e por vazamento de memória há semanas.
 
-**Sistema:** API de relatórios. Java 11. Kubernetes.
+**O que a evidência mostrou.** O primeiro comando útil não foi na JVM: `kubectl describe pod` mostrou `Last State: Terminated, Reason: OOMKilled, Exit Code: 137`. O 137 é `128 + 9` — `SIGKILL`. Nenhum log Java existiria, porque `SIGKILL` não permite shutdown hook.
 
-**Sintoma:** serviço reiniciava todo dia às 3h da manhã sem stack trace, sem log de erro Java. Equipe de desenvolvimento não encontrava nada nos logs.
+**Causa raiz.** O limite de memória do pod era de 2 GiB e o `-Xmx` estava em 2 g. Durante o job de relatórios, o heap se aproximava do máximo e as parcelas fora do heap — metaspace, code cache, stacks das threads do batch, buffers diretos da serialização — somavam algumas centenas de megabytes. O total do cgroup ultrapassava o limite, e o OOM killer do cgroup matava o processo. A JVM nunca chegou a lançar `OutOfMemoryError`: do ponto de vista dela, havia heap.
 
-**Diagnóstico:**
-```bash
-# Verificar logs do kernel (não logs da aplicação):
-kubectl exec -n prod report-api-pod -- dmesg 2>/dev/null | grep -i oom
-# Nada (dmesg não disponível no container)
+**Correção.** Orçar a memória fora do heap com `-XX:NativeMemoryTracking=summary` sob a carga do batch, ajustar `-XX:MaxRAMPercentage` para deixar a folga medida, e adicionar `-XX:+ExitOnOutOfMemoryError` para que uma eventual exaustão de heap produzisse uma saída controlada, com heap dump, antes do `SIGKILL`.
 
-# Verificar eventos do pod Kubernetes:
-kubectl describe pod report-api-pod -n prod | grep -A5 "Events:"
-# Events:
-#   OOMKilled: container report-api exceeded memory limit
-
-# Verificar resource limits:
-kubectl get pod report-api -o yaml | grep -A10 resources:
-# limits:
-#   memory: 2Gi  ← limite do container
-# -Xmx configurado: 2g ← igual ao limite! (sem margem)
-```
-
-**Root cause:** job batch de relatórios rodava às 3h e usava 1.8GB de heap + 400MB de Metaspace + Code Cache + thread stacks = ~2.6GB total. Container tinha limit de 2GB. OOM Killer do cgroup matava o processo via SIGKILL — sem chance de shutdown hook, sem log Java.
-
-**Solução:**
-```bash
-# Ajustar Kubernetes:
-resources:
-  limits:
-    memory: 4Gi  # headroom adequado
-  requests:
-    memory: 3Gi
-
-# Flags JVM:
--XX:MaxRAMPercentage=60  # heap = 60% de 4GB = 2.4GB
--XX:+ExitOnOutOfMemoryError  # saída controlada se JVM esgotar heap
-```
-
-**Resultado:** zero reinicializações desde então. Alertas em Prometheus para uso de memória > 80% do limit.
+**Lição metodológica.** `-Xmx` igual ao limite do container é a receita mais comum de `OOMKilled`, e a mais difícil de diagnosticar de dentro da JVM — porque, de dentro dela, não há nada errado. Em incidentes de "morreu sem log", a primeira pergunta não é sobre o heap: é qual foi o exit code.
 
 ---
 
 ## 9. Anti-patterns
 
-### Anti-pattern 1 — `-Xmx` igual ao limite de memória do container
+### 1. `-Xmx` igual ao limite de memória do container
 
 ```yaml
-# ❌ Sem headroom para memória fora do heap:
+# Errado — nenhuma folga para o que existe fora do heap
 resources:
   limits:
     memory: 4Gi
-# -Xmx4g → heap usa todo o limit
-# Metaspace (~300MB) + CodeCache (~240MB) + stacks (200 × 512KB = 100MB) + ...
-# Total: ~4.6GB > 4GB limit → OOM Killer mata o container
-
-# ✅ Correto: headroom de 25-30%
-resources:
-  limits:
-    memory: 4Gi
-# -XX:MaxRAMPercentage=75 → heap = 3GB
-# Headroom: 1GB para Metaspace + CodeCache + stacks + DirectMemory
+# com -Xmx4g
 ```
 
----
+O processo é morto por `SIGKILL` do cgroup assim que a soma de heap, metaspace, code cache, stacks e buffers diretos ultrapassar o limite — sem exceção Java, sem heap dump, sem shutdown hook. A correção é orçar o que está fora do heap (Tabela 1.7.1-3) **com NMT medido sob a sua carga**, e usar `-XX:MaxRAMPercentage` para deixar essa folga.
 
-### Anti-pattern 2 — Não configurar AlwaysPreTouch em produção
+### 2. Atribuir a `AlwaysPreTouch` uma proteção contra swap
 
 ```bash
-# ❌ Sem AlwaysPreTouch: major page faults durante operação
-java -Xms8g -Xmx8g -jar app.jar
-# Startup rápido: apenas reserva espaço virtual
-# Primeiro GC: 8GB de pages precisam ser fault-in durante a coleta
-# → GC "simples" dura 10-30 segundos na primeira execução
-
-# ✅ Correto: pagar o custo no startup, não durante operação
+# Raciocínio errado:
+#   "com AlwaysPreTouch não há major page faults durante a operação"
 java -Xms8g -Xmx8g -XX:+AlwaysPreTouch -jar app.jar
-# Startup mais lento (~30s extra para 8GB)
-# Operação: zero major page faults de GC
 ```
 
----
+A flag antecipa **minor** faults. Uma página pré-tocada é enviada para swap normalmente se houver pressão de memória, e o major fault subsequente acontece do mesmo jeito. O ganho é previsibilidade — custo concentrado no startup em vez de difuso na operação. Contra swap: dimensionar, `vm.swappiness=1`, e monitorar `VmSwap` e `/proc/pressure/memory`.
 
-### Anti-pattern 3 — THP habilitado em servidor JVM
+### 3. Desabilitar THP por reflexo
 
 ```bash
-# ❌ Default de muitas distribuições: THP=always
-cat /sys/kernel/mm/transparent_hugepage/enabled
-# [always] madvise never
-
-# Impacto: picos de latência periódicos causados por khugepaged
-# Difícil de diagnosticar: não aparece em GC logs, JFR, ou thread dumps
-
-# ✅ Correto: desabilitar THP em todos os servidores com JVM
+# Aplicado sem verificar o que estava configurado nem medir o efeito:
 echo never > /sys/kernel/mm/transparent_hugepage/enabled
-echo never > /sys/kernel/mm/transparent_hugepage/defrag
-# Persistir via /etc/rc.local ou systemd unit
 ```
 
----
+O problema clássico é `defrag=always` (compactação síncrona), não huge pages em si. A alternativa que preserva o ganho de TLB é `enabled=madvise` + `defrag=madvise` + `-XX:+UseTransparentHugePages` (Tabela 1.7.1-7). `never` continua defensável para latência ultrabaixa — desde que seja uma decisão medida, e não um item copiado de um checklist de 2014.
 
-### Anti-pattern 4 — `kill -9` como primeiro recurso
+### 4. `kill -9` como primeiro recurso
 
 ```bash
-# ❌ Matar com SIGKILL antes de tentar SIGTERM:
+# Errado
 kill -9 <pid>
-# SIGKILL não pode ser interceptado → sem shutdown hooks
-# → Conexões de banco não fechadas
-# → Transações não confirmadas (ou não revertidas)
-# → JFR não exportado (arquivo truncado)
-# → Sem heap dump (HeapDumpOnOutOfMemoryError não executa)
-
-# ✅ Correto: SIGTERM primeiro, aguardar, depois SIGKILL se necessário
-kill -TERM <pid>          # JVM executa shutdown hooks
-sleep 30                   # aguardar encerramento gracioso
-kill -0 $pid 2>/dev/null && kill -9 <pid>  # força se ainda vivo
-
-# Em Kubernetes:
-# terminationGracePeriodSeconds: 60  # aguarda 60s antes de SIGKILL
 ```
 
----
-
-### Anti-pattern 5 — Ignorar `ulimit nproc` para pools de threads
+`SIGKILL` não pode ser interceptado: sem shutdown hooks, sem flush de conexões, sem heap dump, com o arquivo de JFR truncado. A sequência correta:
 
 ```bash
-# ❌ ulimit nproc muito baixo: pool rejeita criação de threads
-# ulimit -u 1024 (default em algumas distribuições)
-# ThreadPoolExecutor com 200 threads + GC threads + JIT threads + ...
-# = 250+ threads → execede nproc → java.lang.OutOfMemoryError: unable to create native thread
+kill -TERM <pid>
+for i in $(seq 30); do kill -0 <pid> 2>/dev/null || break; sleep 1; done
+kill -0 <pid> 2>/dev/null && kill -9 <pid>
 
-# Sintoma: OOME sem heap dump, mensagem "unable to create native thread"
-# Diagnóstico:
-cat /proc/<pid>/limits | grep "max user processes"
-ls /proc/<pid>/task | wc -l   # threads atuais
-
-# ✅ Correto: configurar nproc adequadamente
-# /etc/security/limits.conf:
-# appuser soft nproc 65536
-# appuser hard nproc 65536
-
-# Em systemd:
-# [Service]
-# LimitNPROC=65536
+# Kubernetes: terminationGracePeriodSeconds coerente com o tempo real de drenagem
 ```
 
----
-
-### Anti-pattern 6 — Não monitorar OOM Killer em produção
+### 5. Ignorar os limites de descritores e de processos
 
 ```bash
-# ❌ Sem alerta para OOM Killer: serviço "cai sem motivo"
-# Equipe analisa logs Java por horas sem encontrar nada
+# Sintoma A: java.net.SocketException: Too many open files
+grep "Max open files" /proc/<pid>/limits
+ls /proc/<pid>/fd | wc -l
 
-# ✅ Monitorar dmesg para OOM events:
-# Prometheus + node_exporter expõe OOM kills:
-# node_memory_oom_kill_total → incrementa com cada OOM kill
-
-# Alerta Prometheus:
-# alert: OOMKillDetected
-#   expr: increase(node_memory_oom_kill_total[5m]) > 0
-#   annotations:
-#     description: "OOM Killer ativado no host {{ $labels.instance }}"
-
-# Verificação manual:
-journalctl -k --since "-1h" | grep -i "oom\|killed process"
+# Sintoma B: java.lang.OutOfMemoryError: unable to create native thread
+#            (não é falta de heap — é limite de tasks ou de memória nativa)
+grep "Max processes" /proc/<pid>/limits
+ls /proc/<pid>/task | wc -l
 ```
+
+Persistir na unidade systemd (`LimitNOFILE`, `LimitNPROC`) — `ulimit` no shell não sobrevive ao próximo start. E note que o segundo `OutOfMemoryError` engana pelo nome: um heap dump não ajuda, porque o problema não está no heap.
+
+### 6. Não alertar sobre OOM kill
+
+```yaml
+# A métrica do node_exporter é node_vmstat_oom_kill (collector vmstat,
+# lendo o campo oom_kill de /proc/vmstat).
+- alert: OOMKillDetected
+  expr: increase(node_vmstat_oom_kill[5m]) > 0
+  annotations:
+    summary: "OOM killer atuou em {{ $labels.instance }}"
+
+# Em Kubernetes, o sinal complementar (OOM de cgroup, que não aparece no acima):
+- alert: PodOOMKilled
+  expr: increase(kube_pod_container_status_restarts_total[10m]) > 0
+        and on(pod) kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+```
+
+Sem esse alerta, o incidente chega como "o serviço caiu sem motivo" e consome horas de análise de logs de aplicação que, por definição, não contêm nada.
 
 ---
 
 ## 10. Checklist Operacional
 
-### Antes de fazer deploy em produção
+### Antes do deploy
 
-- [ ] THP desabilitado no host: `cat /sys/kernel/mm/transparent_hugepage/enabled` mostra `[never]`?
-- [ ] `swappiness ≤ 10` configurado (`cat /proc/sys/vm/swappiness`)?
-- [ ] `ulimit nofile ≥ 65536` para o usuário da aplicação?
-- [ ] `ulimit nproc ≥ 65536` para o usuário da aplicação?
-- [ ] `-XX:+AlwaysPreTouch` na linha de comando da JVM?
-- [ ] `-XX:+ExitOnOutOfMemoryError` configurado?
-- [ ] `-XX:+HeapDumpOnOutOfMemoryError` com path válido (`/var/dumps/`)?
-- [ ] `-Xmx` deixa ≥ 25% de headroom dentro do memory limit do container?
-- [ ] `-XX:+UseContainerSupport` ativo (default JDK 11+)?
-- [ ] `oom_score_adj` configurado (ex: `-500`) para reduzir chance de OOM kill?
-- [ ] Alerta configurado para OOM Killer (`node_memory_oom_kill_total`)?
+- [ ] Memória fora do heap **medida** com `-XX:NativeMemoryTracking=summary` sob carga real — e não estimada por regra de bolso?
+- [ ] `-Xmx` ou `MaxRAMPercentage` deixa a folga medida dentro de `memory.max`?
+- [ ] `-XX:+ExitOnOutOfMemoryError` e `-XX:+HeapDumpOnOutOfMemoryError` com `HeapDumpPath` em volume que sobrevive ao restart?
+- [ ] `vm.swappiness ≤ 1` (ou swap desabilitado, como em nós Kubernetes por padrão), persistido em `sysctl.d`?
+- [ ] Modo de THP **verificado** (`enabled` e `defrag`) e decisão tomada com base na Tabela 1.7.1-7 — com `-XX:+UseTransparentHugePages` se o modo for `madvise`?
+- [ ] `LimitNOFILE` e `LimitNPROC` na unidade systemd, não no shell?
+- [ ] `ActiveProcessorCount` conferido de dentro do container, e `ParallelGCThreads` avaliado para a quota?
+- [ ] Alertas para `node_vmstat_oom_kill`, `OOMKilled` do pod, `nr_throttled/nr_periods` e `VmSwap`?
+- [ ] `/proc/pressure/*` exportado como métrica — é o sinal mais antecipado que existe?
+- [ ] `-Xlog:gc*` com rotação configurada, e o horizonte de retenção cobre o intervalo entre incidentes?
 
-### Durante incidente
+### Durante o incidente
 
-- [ ] Verificou `dmesg | grep oom` antes de analisar logs Java?
-- [ ] Verificou `VmSwap` em `/proc/<pid>/status`?
-- [ ] Verificou `throttled_usec` em `/sys/fs/cgroup/cpu.stat`?
-- [ ] Verificou estado das threads (`D` = uninterruptible I/O)?
-- [ ] Coletou `vmstat 1 60` para ver si/so (swap) e cs (context switches)?
-- [ ] Verificou `MajFlt` antes e depois de uma pausa longa de GC?
-- [ ] Verificou FD count vs limit antes de investigar SocketException?
+- [ ] Exit code verificado **antes** de procurar logs de aplicação (137 = `SIGKILL`)?
+- [ ] `dmesg -T | grep -i "killed process"` e `memory.events` do cgroup consultados?
+- [ ] `VmSwap` e delta de `majflt` (campo 12 de `/proc/<pid>/stat`) medidos ao redor da pausa?
+- [ ] `nr_throttled / nr_periods` comparado com o baseline?
+- [ ] `/proc/pressure/{cpu,memory,io}` coletado?
+- [ ] Pausa registrada pelo GC log comparada com a pausa observada pelo cliente — e a diferença atribuída a uma camada específica?
+- [ ] Contagem de descritores e de threads comparada com os respectivos limites?
+- [ ] Estado das threads verificado quanto a `D` (sono ininterrupto = espera de I/O)?
 
 ---
 
-## 11. Deep Dive — Nível Expert
+## 11. Deep Dive
 
-### Huge Pages explícitas (não THP): benefício sem penalidade
+### Huge pages explícitas
 
-THP é problemático, mas huge pages explícitas (2MB ou 1GB) podem beneficiar JVMs com heaps grandes ao reduzir TLB pressure:
-
-```bash
-# Configurar huge pages explícitas (não THP):
-# 1. Alocar huge pages:
-echo 2048 > /proc/sys/vm/nr_hugepages  # 2048 × 2MB = 4GB
-
-# 2. Verificar disponibilidade:
-grep Huge /proc/meminfo
-# HugePages_Total: 2048
-# HugePages_Free:  2048
-
-# 3. Habilitar na JVM (use -Xms = -Xmx para funcionar):
-java -Xms8g -Xmx8g \
-     -XX:+UseLargePages \
-     -XX:LargePageSizeInBytes=2m \
-     -XX:+AlwaysPreTouch \
-     -jar app.jar
-
-# Benefício: TLB coverage de heap aumenta de 4KB/entry para 2MB/entry
-# 8GB de heap: sem huge pages = 2M TLB entries; com = 4096 entries
-# Resultado: menos TLB misses durante GC → GC até 15% mais rápido
-
-# Alternativa: 1GB huge pages (requer boot param):
-# hugepagesz=1G hugepages=8  → 8GB de huge pages de 1GB
-```
-
-### NUMA topology e JVM
-
-Servidores modernos de datacenter têm múltiplos sockets NUMA (Non-Uniform Memory Access):
-
-```
-Socket 0 (NUMA node 0)     Socket 1 (NUMA node 1)
-├── 16 cores                ├── 16 cores
-├── 128GB RAM local         ├── 128GB RAM local
-└── L3 Cache (32MB)         └── L3 Cache (32MB)
-         │                           │
-         └─────── QPI/UPI ───────────┘
-                  ~80ns latência
-
-Acesso local:  ~10ns (RAM do mesmo socket)
-Acesso remoto: ~40-80ns (RAM do outro socket) = 4-8× mais lento
-
-JVM sem NUMA awareness:
-  Heap alocado em qualquer node → GC threads do node 0 acessam
-  objetos no node 1 → 4-8× mais latência de memória
-
-JVM com NUMA:
-  -XX:+UseNUMA → JVM particiona o heap por NUMA node
-  GC thread do node X prefere acessar heap do node X
-```
+Diferente de THP, as *hugetlb* são reservadas antecipadamente pelo administrador e nunca são enviadas para swap:
 
 ```bash
-# Verificar NUMA topology:
-numactl --hardware
+# 1. Reservar — faça CEDO no boot: a reserva falha se a memória já estiver fragmentada
+echo 4096 > /proc/sys/vm/nr_hugepages          # 4096 × 2 MB = 8 GB
+grep Huge /proc/meminfo                        # confirme HugePages_Total e _Free
 
-# Rodar JVM no node específico:
+# 2. Permitir que o usuário da JVM as use
+#    - o processo precisa de memlock suficiente (LimitMEMLOCK no systemd)
+#    - para memória compartilhada, vm.hugetlb_shm_group com o GID do usuário
+
+# 3. Usar
+java -Xms8g -Xmx8g -XX:+UseLargePages -XX:+AlwaysPreTouch -jar app.jar
+
+# 4. CONFIRMAR — este passo não é opcional
+java -Xms8g -Xmx8g -XX:+UseLargePages -Xlog:pagesize -version
+grep Huge /proc/meminfo                        # HugePages_Free deve ter caído
+```
+
+> **Armadilha:** se as huge pages não puderem ser obtidas, a JVM **não falha**: ela emite um aviso e cai silenciosamente para páginas de 4 KB. Você fica com a flag na linha de comando, a convicção de que ativou, e nenhum dos benefícios. O passo 4 é o que distingue configurar de acreditar ter configurado.
+
+O ganho vem da cobertura de TLB e concentra-se nas fases de marcação do GC, que percorrem muita memória com pouca localidade. A magnitude depende do tamanho do heap, do coletor e do padrão de acesso da aplicação — meça no seu caso, com o mesmo workload, em vez de adotar um percentual publicado.
+
+### NUMA
+
+```
+Socket 0 (nó 0)                    Socket 1 (nó 1)
+├── N núcleos                      ├── N núcleos
+├── DRAM local                     ├── DRAM local
+└── L3 própria                     └── L3 própria
+         └──────── UPI/Infinity Fabric ────────┘
+
+Latências (ordem de grandeza, servidores modernos):
+  DRAM local ......... ~80–100 ns
+  DRAM remota ........ ~150–300 ns    → fator ~2–3×
+```
+
+> **Armadilha:** aparece com frequência a afirmação de que o acesso local seria de ~10 ns. Isso é latência de **cache L2/L3**, não de DRAM. Nenhum acesso à memória principal custa 10 ns. Usar esse número faz o fator NUMA parecer 4–8× e leva a decisões de tuning desproporcionais ao ganho real. O Módulo 1.7.2 detalha a hierarquia completa.
+
+```bash
+numactl --hardware              # nós, núcleos por nó, e a matriz de distâncias
+numastat -p <pid>               # numa_hit, numa_miss, local_node, other_node
+
+# Confinar o processo a um nó (se ele couber lá):
 numactl --cpunodebind=0 --membind=0 java -jar app.jar
 
-# JVM NUMA-aware:
-java -XX:+UseNUMA -XX:+UseG1GC -jar app.jar
-
-# Verificar distribuição de memória NUMA do processo:
-numastat -p <pid>
-# Mostra quanto heap está em cada NUMA node
+# Ou deixar a JVM distribuir o heap por nó:
+java -XX:+UseNUMA -jar app.jar
 ```
 
-### `/proc/<pid>/smaps`: análise detalhada de mapeamentos de memória
+> **Específico de versão:** `-XX:+UseNUMA` **não é um recurso genérico da JVM**. O Parallel GC é NUMA-aware há muitos anos, e o **G1 passou a ser no JDK 14 (JEP 345, apenas Linux)**. Com Serial, ZGC ou Shenandoah, a flag é aceita e **não produz** o particionamento descrito — o ZGC tem tratamento próprio de NUMA, não controlado por ela. Confira o coletor antes de prescrever a flag, e verifique o efeito com `-Xlog:gc+heap+numa` e `numastat` antes e depois.
+
+Vale ainda registrar o limite do que `UseNUMA` compra: ele melhora a localidade de **alocação** (TLABs por nó). Um objeto promovido para a old gen por uma thread de GC de outro nó pode acabar longe da thread que o usa, e nenhuma flag conserta isso. Para latência determinística em processo que cabe em um nó, confinar com `numactl` costuma ser mais efetivo do que distribuir.
+
+### `smaps`: onde a memória realmente está
 
 ```bash
-# smaps mostra cada VMA com detalhe:
-cat /proc/<pid>/smaps | grep -A15 "heap"
+# Soma de RSS e swap por tipo de mapeamento:
+awk '/^[0-9a-f]/ { nome = ($NF ~ /^\[|\//) ? $NF : "[anon]" }
+     /^Rss:/     { rss[nome]  += $2 }
+     /^Swap:/    { swap[nome] += $2 }
+     END { for (n in rss)
+             printf "%-40s RSS=%8.1f MB  Swap=%6.1f MB\n", n, rss[n]/1024, swap[n]/1024 }' \
+    /proc/<pid>/smaps | sort -k2 -rn | head -20
 
-# Saída típica:
-# 7f3a00000000-7f3c00000000 rw-p 00000000 00:00 0  [anon]  ← heap Java (2GB)
-# Size:            2097152 kB   ← tamanho virtual reservado
-# Rss:             1843200 kB   ← em RAM física
-# Pss:             1843200 kB   ← proporcional (sem compartilhamento)
-# Shared_Clean:          0 kB
-# Shared_Dirty:          0 kB
-# Private_Clean:         0 kB
-# Private_Dirty:   1843200 kB   ← páginas sujas (modificadas)
-# Referenced:      1843200 kB
-# Anonymous:       1843200 kB
-# Swap:                  0 kB   ← deve ser 0!
-# KernelPageSize:       4 kB    ← tamanho de página do kernel
-# MMUPageSize:          4 kB    ← tamanho de página do MMU
-# Huge:                  0 kB   ← se > 0: huge pages em uso
-
-# Script para resumir por tipo de mapeamento:
-awk '/^[0-9a-f]/{name=$NF} /^Rss:/{rss[$name]+=$2} \
-     /^Swap:/{swap[$name]+=$2} END {
-     for (n in rss) printf "%s: RSS=%dMB Swap=%dMB\n", n, rss[n]/1024, swap[n]/1024
-}' /proc/<pid>/smaps | sort -t= -k2 -rn | head -20
+# Quanto do heap está em huge pages:
+grep -E "^AnonHugePages" /proc/<pid>/smaps | awk '{s+=$2} END {print s/1024 " MB"}'
 ```
 
-### `perf` para análise de syscalls e hardware events
+O `smaps` é o instrumento que fecha a lacuna entre "a JVM diz que usa X" e "o cgroup diz que o processo usa Y". Ele mostra, mapeamento por mapeamento, quanto é residente, quanto está em swap e quanto está em huge pages — e é onde se descobre que a diferença estava em buffers diretos, em bibliotecas nativas ou em stacks de threads.
+
+### `perf` para o que está abaixo da JVM
 
 ```bash
-# Syscall summary (quais syscalls consome mais tempo):
-sudo perf stat -e 'syscalls:sys_enter_*' -p <pid> sleep 10
-# Output: contagem de cada tipo de syscall durante 10s
+# Contadores de hardware do processo:
+perf stat -p <pid> -- sleep 10
+# page-faults, context-switches, cpu-migrations, cache-misses, branch-misses
 
-# Hardware performance counters:
-sudo perf stat -p <pid> sleep 5
-# cache-misses, cache-references, branch-misses, page-faults
-# Muitos page-faults → pressão de memória/swap
-# Alto cache-miss rate → poor data locality
+# Onde o tempo de kernel está sendo gasto:
+perf record -g -p <pid> -- sleep 30
+perf report --stdio --sort=comm,dso | head -40
 
-# Flame graph de kernel (incluindo syscalls):
-sudo perf record -g -p <pid> sleep 30
-sudo perf script | FlameGraph/stackcollapse-perf.pl | FlameGraph/flamegraph.pl > kernel.svg
-# Mostra tempo em syscalls e kernel code integrado com Java stack
+# Requer permissão; em container:
+#   host: sysctl kernel.perf_event_paranoid=1
+#   docker run --cap-add SYS_ADMIN ...
 ```
 
-### `strace` seletivo para diagnosticar syscalls lentas
+Para stacks Java integradas às de kernel é necessário `-XX:+PreserveFramePointer` e um mapa de símbolos — assunto do Módulo 1.6.1, que trata de profiling propriamente dito.
+
+### `strace`: útil, caro, e só em staging
 
 ```bash
-# ATENÇÃO: strace tem overhead muito alto (~10× mais lento) — usar apenas em staging
-# Rastrear apenas syscalls lentas (> 100ms):
-sudo strace -T -p <pid> -e trace=read,write,connect,accept 2>&1 \
-    | awk '/[0-9]+\.[0-9]+$/ {time=$NF; gsub(/<|>/,"",time); if(time>0.1) print}' \
-    | head -20
+# Resumo por syscall — comece por aqui:
+strace -c -f -p <pid> -- sleep 30
 
-# Resumo de todas as syscalls com tempo total:
-sudo strace -c -p <pid> sleep 30
-# Output: % time, seconds, calls, errors, syscall name
+# Syscalls individuais com duração, filtrando as lentas:
+strace -T -f -p <pid> -e trace=read,write,openat,futex 2>&1 \
+  | awk -F'<' '/</ { d = $NF + 0; if (d > 0.1) print }'
 ```
+
+O `strace` intercepta cada syscall com `ptrace`, e a sobrecarga é da ordem de uma a duas ordens de grandeza sobre o custo de cada chamada. Em um processo com muitas syscalls, isso muda o comportamento que você quer observar — e pode, por si só, causar timeouts em produção. Use `-c` para o resumo, prefira `perf trace` ou eBPF quando disponíveis, e nunca anexe a um processo produtivo sem plano de saída.
 
 ---
 
@@ -1084,96 +969,112 @@ sudo strace -c -p <pid> sleep 30
 
 ### Básico
 
-**B1 — Diagnóstico de configuração:**
-Dado este environment:
-```
-Servidor: 16GB RAM, 8 cores
-JVM flags: -Xms8g -Xmx8g
-swappiness: 60
-THP: always
-ulimit nofile: 1024
-```
-Identifique todos os problemas e escreva a configuração correta de OS e JVM flags.
+**B1.** Um host tem 16 GB de RAM e 8 núcleos. A JVM roda com `-Xms8g -Xmx8g`, `vm.swappiness=60`, THP em `always` com `defrag=always`, e `Max open files` em 1024. Liste os problemas em ordem de risco e escreva a configuração corrigida, justificando cada mudança.
 
-*Resposta esperada:* (1) `-Xmx8g` em 16GB sem headroom para OS → swap provável; reduzir para 12GB. (2) `swappiness=60` → swap agressivo; mudar para 10. (3) THP=always → picos de latência; mudar para never. (4) `nofile=1024` → baixo para aplicação de alta conexão; mudar para 65536. (5) Adicionar `-XX:+AlwaysPreTouch`, `-XX:+ExitOnOutOfMemoryError`.
+**B2.** Você recebe: "o serviço reiniciou às 03:17, sem log de erro; o arquivo de log termina às 03:16:52". Liste, em ordem, os três primeiros comandos que executaria e o que cada um permite concluir ou descartar.
 
----
-
-**B2 — Identificar causa de "serviço caiu sem log":**
-Você recebe o ticket: "O serviço Java reiniciou às 03:17 sem nenhum log de erro. O arquivo de log termina abruptamente às 03:16:52." Liste em ordem os 3 primeiros comandos que você executaria e o que cada um revela.
-
-*Resposta esperada:* (1) `dmesg | grep -i "oom\|killed"` → OOM Killer logs. (2) `journalctl -k --since "03:00" --until "03:30"` → kernel messages with timestamps. (3) `kubectl describe pod <name>` ou `systemctl status <service>` → exit code (137 = SIGKILL = OOM).
-
----
-
-**B3 — Calcular headroom necessário:**
-Uma JVM tem: `-Xmx6g`, Metaspace de 400MB, Code Cache de 240MB, 150 threads com `-Xss=512k`, DirectMemory de 512MB. Qual o tamanho mínimo de container memory limit? Qual valor de `-XX:MaxRAMPercentage` com esse limit?
-
-*Resposta esperada:* Total = 6GB + 0.4GB + 0.24GB + (150 × 0.5MB = 75MB) + 0.5GB + ~100MB OS overhead ≈ 7.4GB. Container limit mínimo com 25% headroom: ~10GB. MaxRAMPercentage: 6GB/10GB = 60%.
-
----
+**B3.** Uma JVM tem `-Xmx6g`, 150 threads, e a aplicação usa buffers diretos. Explique por que a soma "6 GB + metaspace + code cache + 150 × 1 MB + direct" é um mau ponto de partida para o `memory.max` do container, e descreva o procedimento correto para chegar ao número.
 
 ### Intermediário
 
-**I1 — Diagnóstico de THP:**
-Um serviço tem p99 = 45ms mas GC logs mostram pausas máximas de 8ms. O flame graph de CPU mostra distribuição uniforme sem hotspot. Descreva o processo de investigação para confirmar ou descartar THP como causa, incluindo os comandos exatos e o que cada um revela.
+**I1.** Um serviço tem p99 de 45 ms enquanto o GC log mostra pausa máxima de 8 ms. O flame graph de CPU é plano. Descreva a investigação completa das causas de OS possíveis, com os comandos exatos e o que cada resultado permitiria **descartar** — a ordem importa, e uma hipótese descartada vale tanto quanto uma confirmada.
 
----
+**I2.** Projete o sizing de um serviço Spring Boot com, medido em 30 dias: heap máximo de 2,8 GB, metaspace de 280 MB, 180 threads no pico, 256 MB de buffers diretos e 200 MB de code cache ocupado. Defina `memory.limits`, `memory.requests`, as flags da JVM e os alertas — justificando a folga escolhida.
 
-**I2 — Container sizing:**
-Você tem um serviço Spring Boot com as seguintes características observadas em produção por 30 dias:
-- Heap máximo usado: 2.8GB
-- Metaspace máximo: 280MB
-- Threads no pico: 180 (stack 512KB cada)
-- DirectMemory: 256MB
-- Code Cache: 200MB
-
-Projete o sizing completo: (a) limite de memória do container Kubernetes, (b) requests de memória, (c) flags JVM, (d) alertas de memória.
-
----
+**I3.** Um container com quota de 2 vCPUs apresenta `nr_throttled/nr_periods` de 0,25 e pausas de GC três vezes maiores que em bare metal com o mesmo heap. Explique o mecanismo e ordene as quatro remediações da Seção 6 por custo e efeito neste caso.
 
 ### Avançado
 
-**A1 — NUMA investigation:**
-Em um servidor com 2 sockets NUMA (32 cores + 256GB por socket), uma JVM com 100GB de heap está lenta. `numastat -p <pid>` mostra 60% das páginas no node 0 e 40% no node 1, mas todas as GC threads estão no node 0. Calcule o impacto em latência de GC (acesso local ~10ns, remoto ~60ns, working set de 30GB durante Minor GC). Proponha a solução e os flags necessários.
+**A1.** Em um servidor de 2 nós NUMA, uma JVM com heap de 100 GB está lenta. `numastat -p <pid>` mostra 60% das páginas no nó 0 e 40% no nó 1, e as threads de GC concentradas no nó 0. Usando latência local de ~90 ns e remota de ~220 ns, estime o custo adicional de uma marcação que percorra 30 GB. Depois discuta por que a estimativa é um **limite superior** e quais efeitos reais a reduzem — e proponha a correção, verificando primeiro se ela se aplica ao coletor em uso.
 
----
+**A2.** Escreva o playbook completo de preparação de um servidor bare metal (32 núcleos, 256 GB de RAM, NVMe) para uma JVM com SLO de p99 abaixo de 20 ms. Cubra: THP, huge pages explícitas, swappiness, limites, NUMA, isolamento de CPU e flags da JVM. Para **cada** item, declare: a justificativa, o comando de verificação de que surtiu efeito, e em que condição você tomaria a decisão oposta.
 
-**A2 — OS tuning completo:**
-Você recebeu um novo servidor bare metal (32 cores, 256GB RAM, SSD NVMe) para hospedar uma JVM crítica com SLO de p99 < 20ms. Escreva o playbook completo de configuração de OS, incluindo: THP, huge pages, swappiness, ulimits, NUMA, CPU affinity, e qualquer outra configuração relevante. Justifique cada escolha com base nos conceitos deste módulo.
+**A3.** Escreva um script que, dado um PID, decida entre quatro diagnósticos — pressão de memória, throttling de CPU, exaustão de descritores e saturação de I/O — e emita a evidência que sustenta a conclusão. Cada leitura deve ser validada quanto a não retornar vazio, e o script deve distinguir "métrica saudável" de "métrica não coletada".
+
+<details>
+<summary><strong>Gabarito comentado</strong></summary>
+
+**B1:** Em ordem de risco. **(1) `-Xmx8g` em 16 GB é o problema mais grave**, porque não deixa espaço para as parcelas fora do heap **nem** para o page cache do sistema; sob carga, o kernel começa a fazer swap do heap, e o Módulo mostra por que isso é patológico para um coletor. Reduza para 8–10 GB de total de processo (heap na casa de 6–8 GB) ou aumente a RAM. **(2) `swappiness=60`** é o default do kernel e é agressivo demais aqui: coloque em 1 — não em 0, que desabilita completamente e pode antecipar o OOM killer em vez de degradar. **(3) THP `always`+`defrag=always`** é a configuração que causa stalls síncronos de compactação: mude para `madvise`/`madvise` e adicione `-XX:+UseTransparentHugePages`, preservando o ganho de TLB (a alternativa `never` é defensável, mas perde o ganho e deve ser medida). **(4) `Max open files` em 1024** é baixo para qualquer serviço de rede: 65536 na unidade systemd via `LimitNOFILE`. **Acrescente ainda** `-XX:+AlwaysPreTouch` (previsibilidade), `-XX:+ExitOnOutOfMemoryError` e `-XX:+HeapDumpOnOutOfMemoryError`, e ligue NMT para medir o que hoje é estimativa.
+
+**B2:** (1) **Exit code**, antes de qualquer coisa: `systemctl status <serviço>` ou `kubectl describe pod`. Um 137 (`128+9`) indica `SIGKILL` e reorienta toda a investigação — explica de imediato por que não há log, porque `SIGKILL` não permite shutdown hook. Um 1 ou 143 apontaria para outro caminho. (2) **`dmesg -T | grep -iE "out of memory|killed process"`** e, em container, `memory.events` do cgroup: distingue o OOM global do OOM de cgroup, que têm correções diferentes (Tabela 1.7.1-5). (3) **`journalctl -k --since "03:00" --until "03:30"`**: contextualiza com o resto do kernel — pode revelar erro de hardware, reset de disco, oom de outro processo no mesmo host. Só depois desses três é que faz sentido abrir logs de aplicação. A ordem é o ponto do exercício: os três primeiros comandos são todos fora da JVM.
+
+**B3:** Porque a soma mistura **reserva** com **residência**. Os 150 MB de stacks são espaço de endereçamento reservado (1 MB por thread), e o RSS real costuma ser uma fração pequena disso, já que a maioria das threads não usa pilha profunda. O code cache reserva 240 MB por default e tipicamente ocupa muito menos. Somar tudo superestima e leva a pedir memória que não será usada — o que em Kubernetes custa dinheiro e piora o binpacking. Somar só o `-Xmx` subestima e produz `OOMKilled`. **Procedimento correto:** (i) ligar `-XX:NativeMemoryTracking=summary` e rodar a carga real, incluindo os picos (batch, relatórios); (ii) coletar `jcmd <pid> VM.native_memory summary` no pico e anotar *committed*, não *reserved*; (iii) comparar com `memory.current` do cgroup no mesmo instante, que é o número que o kernel usa para decidir matar; (iv) definir `memory.max` com 20–30% de folga sobre o pico observado; (v) derivar `MaxRAMPercentage` desse limite. A folga cobre variação de carga e crescimento de metaspace por deploy — não é margem arbitrária, é a variância medida.
+
+**I1:** A investigação é uma sequência de descartes, e cada passo deve **eliminar** uma camada. (1) **Swap:** `grep VmSwap /proc/<pid>/status` e delta de `majflt` (`awk '{print $12}' /proc/<pid>/stat`) ao redor dos picos. Zero nos dois descarta swap definitivamente — e é o descarte mais barato. (2) **Throttling:** `nr_throttled/nr_periods` em `cpu.stat`. Zero descarta throttling; valor alto explica a diferença e a correção está na Seção 6. (3) **Pressão sistêmica:** `/proc/pressure/{cpu,memory,io}` — o campo `full` diferente de zero indica que *todas* as tasks ficaram paradas, o que aponta para o host e não para a aplicação. (4) **THP:** verificar `enabled` e `defrag`; se `always`/`always`, a periodicidade dos picos é a evidência a procurar (Caso 1). (5) **Time to safepoint:** `-Xlog:safepoint` — a pausa pode estar no *tempo até parar*, não na coleta, e nesse caso o GC log realmente não a mostra. (6) **Vizinhança:** `mpstat -P ALL` e `%steal` diferente de zero indicam contenção no hypervisor — nada que você faça no processo resolve. *O ponto do exercício:* a p99 de 45 ms com pausa máxima de 8 ms significa que ~37 ms estão em algum lugar que o GC log não cobre, e o trabalho é eliminar candidatos até sobrar um. Uma hipótese descartada com evidência vale tanto quanto uma confirmada, porque impede que se volte a ela.
+
+**I2:** *Soma dos picos medidos:* 2,8 (heap) + 0,28 (metaspace) + 0,2 (code cache ocupado) + 0,256 (direct) ≈ 3,54 GB, mais stacks e estruturas internas do GC. As 180 threads reservam 180 MB mas residem bem menos — conte com algo entre 40 e 80 MB de RSS. Estruturas internas do G1 ficam em torno de alguns por cento do heap. *Total realista:* ~3,8–4,0 GB. **`limits.memory: 5Gi`** (folga de ~25% sobre o pico) e **`requests.memory: 4Gi`** — requests próximo do consumo real para não desperdiçar binpacking, limits com a folga. *Flags:* `-XX:MaxRAMPercentage=60` (3 GB de heap em 5 GiB, com margem sobre os 2,8 GB observados), `-XX:MaxMetaspaceSize=384m` (teto explícito impede que um vazamento de classloader consuma tudo em silêncio), `-XX:MaxDirectMemorySize=384m`, `-XX:+AlwaysPreTouch`, `-XX:+ExitOnOutOfMemoryError`, `-XX:+HeapDumpOnOutOfMemoryError` com path em volume persistente, `-XX:NativeMemoryTracking=summary`. *Alertas:* `memory.current/memory.max > 0,85`; qualquer `OOMKilled`; `VmSwap > 0`; `nr_throttled/nr_periods > 0,05`; metaspace acima de 80% do teto; e `/proc/pressure/memory` com `full` diferente de zero. *A justificativa da folga:* 25% cobre a variância medida em 30 dias mais o crescimento de metaspace entre deploys — se você tem os dados de 30 dias, use o p99 do consumo e não o máximo, e declare isso.
+
+**I3:** *Mecanismo:* com quota de 2 vCPUs, o cgroup recebe 200 ms de crédito por período de 100 ms. Uma pausa STW com várias threads de GC consome esse crédito em tempo de parede muito menor — com 8 threads de GC, os 200 ms se esgotam em 25 ms. As threads são então **suspensas até o próximo período**, e a pausa que teria 30 ms passa a durar mais de 100 ms. O GC log registra o tempo total e não tem como atribuí-lo à suspensão; do ponto de vista do coletor, o trabalho simplesmente demorou. Um `nr_throttled/nr_periods` de 0,25 significa que um em cada quatro períodos termina com o cgroup suspenso. *Ordenação das remediações:* **(1) Dimensionar `ParallelGCThreads` para a quota** — custo zero, efeito grande e imediato neste caso: menos threads de GC consumindo crédito em paralelo reduzem a chance de esgotá-lo dentro de um período, e a coleta com 2 threads em 2 vCPUs termina mais cedo em tempo de parede do que com 8 threads throttled. Confira antes o que `ActiveProcessorCount` reportou. **(2) Aumentar o período mantendo a proporção** (`400000 200000`) — custo zero de infraestrutura, tolera o dobro de rajada com a mesma média; a objeção é que a suspensão, quando ocorrer, será mais longa. **(3) Aumentar a quota** — funciona, custa dinheiro, e se a causa era a ergonomia do item 1 você paga por um problema que não existia. **(4) Remover o CPU limit** — o efeito mais completo, mas é decisão de plataforma e exige cluster com folga. *A lição:* a resposta reflexa (aumentar a quota) é a terceira da lista.
+
+**A1:** *Estimativa:* dos 30 GB percorridos, 40% estão no nó remoto = 12 GB. Em linhas de cache de 64 bytes, são 12 GB / 64 B ≈ 2 × 10⁸ acessos remotos. A diferença por acesso é 220 − 90 = 130 ns, o que dá ≈ 26 s. *Por que isso é um limite superior — e a parte mais importante da resposta:* a conta pressupõe que **todo** acesso vai à DRAM e que **nenhum** deles se sobrepõe. Nenhuma das duas premissas vale. (i) Boa parte dos acessos é servida por L1/L2/L3, sem chegar à memória. (ii) CPUs modernas têm *memory-level parallelism*: dezenas de faltas de cache ficam pendentes simultaneamente, de modo que as latências se sobrepõem em vez de somar. (iii) O prefetcher acerta bem em percursos com alguma regularidade. (iv) As threads de GC rodam em paralelo, e os 26 s se dividiriam entre elas. O número real costuma ficar uma ordem de grandeza abaixo — o valor da conta é estabelecer que o efeito é **significativo**, não prever a duração. *Correção, com a verificação primeiro:* antes de qualquer flag, confira o **coletor**. `-XX:+UseNUMA` é implementado por Parallel GC e por G1 (JEP 345, JDK 14, só Linux); com ZGC ou Shenandoah a flag é aceita e não faz o que se espera. Se for G1 ou Parallel, `-XX:+UseNUMA` melhora a localidade de alocação; valide com `numastat` antes e depois e com `-Xlog:gc+heap+numa`. Se o processo couber em um nó — o que 100 GB de heap em um servidor de 2 nós pode permitir — confinar com `numactl --cpunodebind --membind` dá latência mais determinística do que distribuir. E registre o limite: nem `UseNUMA` nem `numactl` impedem que a promoção para a old gen afaste um objeto da thread que o consome.
+
+**A2:** O playbook deve ter, para cada item, três colunas: decisão, verificação e condição de reversão. Um esqueleto do que se espera. **THP:** `madvise`/`madvise` + `-XX:+UseTransparentHugePages`; verificar com `grep AnonHugePages /proc/<pid>/status` diferente de zero; reverteria para `never` se o histograma de latência mostrasse stalls correlacionados com atividade de compactação. **Huge pages explícitas:** reservar cedo no boot, `LimitMEMLOCK` adequado; verificar com `-Xlog:pagesize` e queda em `HugePages_Free`; **não** usar se o host tem outros processos com necessidade variável de memória, porque a reserva é inflexível. **Swappiness:** 1; verificar `VmSwap` permanentemente zero e `/proc/pressure/memory` com `full` zerado; se o `full` subir, o problema é dimensionamento e nenhum ajuste de swappiness resolve. **Limites:** `LimitNOFILE=65536`, `LimitNPROC=65536`; verificar em `/proc/<pid>/limits` — não em `ulimit -a` do seu shell, que é outro processo. **NUMA:** medir com `numactl --hardware` e `numastat`; se o processo couber em um nó, confinar; senão, `UseNUMA` **se** o coletor o suportar. **Isolamento de CPU:** `isolcpus`/`nohz_full` para as threads críticas apenas se o SLO justificar; verificar com `mpstat -P ALL`; reverteria se o isolamento reduzisse a CPU disponível para GC e JIT a ponto de aumentar as pausas — trade-off real e frequentemente subestimado. **JVM:** `AlwaysPreTouch` (reverteria se o tempo de startup entrasse no SLO), `ExitOnOutOfMemoryError`, `HeapDumpOnOutOfMemoryError`, NMT, `-Xlog:gc*` com rotação. *O critério de avaliação do exercício é a terceira coluna:* um playbook sem condição de reversão é uma lista de crenças.
+
+**A3:** Estrutura esperada, e o requisito que diferencia uma resposta boa de uma superficial é o tratamento de leitura vazia. Para cada diagnóstico: **(i) Pressão de memória** — ler `VmSwap` de `status`, `majflt` (campo 12 de `stat`) em duas amostras separadas por alguns segundos, e `full` de `/proc/pressure/memory`; concluir "pressão" se o delta de `majflt` for consistentemente positivo ou `VmSwap` for diferente de zero. **(ii) Throttling** — `nr_throttled` e `nr_periods` de `cpu.stat` em duas amostras; concluir pela razão dos deltas, não pelos acumulados desde o boot, que diluem qualquer episódio recente. **(iii) Descritores** — contagem de `/proc/<pid>/fd` contra `Max open files` de `limits`, tratando `unlimited` explicitamente antes de qualquer aritmética. **(iv) I/O** — `b` do `vmstat` e `some` de `/proc/pressure/io`. *O requisito central:* cada leitura deve ser validada. Um `grep` que não casa retorna vazio, e imprimir vazio produz uma linha que se lê como "zero, tudo bem". O script deve emitir três estados distintos — `OK`, `ALERTA` e `NÃO COLETADO` — e o terceiro precisa ser tão visível quanto o segundo. É exatamente o modo de falha que motivou o item 27 da Lista de Caça ao Folclore: um `grep MajFlt /proc/<pid>/status` não dá erro, não retorna nada, e o diagnóstico conclui que não há major faults. Um script de diagnóstico que não distingue "medi e está bom" de "não consegui medir" é pior que nenhum, porque produz falsa confiança no momento em que ela custa mais caro.
+
+</details>
 
 ---
 
 ## 13. Resumo Executivo
 
-- **JVM é um processo Linux** — sujeito a scheduler CFS, demand paging, OOM Killer, cgroup limits, ulimits, e todos os mecanismos do kernel.
-- **Heap em swap = GC lento** — cada major page fault durante GC custa 10–100ms; com milhares de páginas swapadas, uma pausa de 200ms vira 30 minutos.
-- **`-XX:+AlwaysPreTouch` é obrigatório em produção** — paga o custo de page faults no startup; garante zero major faults durante operação.
-- **THP causa picos de latência invisíveis** — `khugepaged` compacta memória periodicamente com stalls de dezenas de ms; desabilitar sempre em servidores JVM.
-- **OOM Killer mata sem log Java** — SIGKILL não pode ser interceptado; verificar `dmesg` antes de analisar logs de aplicação em crash sem rastro.
-- **`-Xmx` ≠ memória total da JVM** — Metaspace + CodeCache + stacks + DirectMemory adicionam 0.5–2GB além do heap; configurar container limit com 25–30% de headroom.
-- **UseContainerSupport detecta cgroup limits** — sem ele, JVM em container de 4GB com host de 128GB pode tentar alocar 32GB de heap.
-- **CPU throttling em containers causa latência errática** — GC threads throttled → pausa de GC 2–3× maior; monitorar `throttled_usec` em `/sys/fs/cgroup/cpu.stat`.
-- **ulimits limitam threads e file descriptors silenciosamente** — `nofile=1024` com centenas de conexões = `SocketException`; `nproc=1024` com pool grande = OOME "unable to create native thread".
-- **NUMA topology importa para heaps grandes** — acesso a memória remota é 4–8× mais lento; `-XX:+UseNUMA` particiona o heap por NUMA node.
+- **A JVM administra endereços virtuais; o kernel administra RAM física.** O desalinhamento entre as duas administrações produz a maior parte dos incidentes que chegam rotulados como "problema de GC".
+- **Contadores de page fault estão em `/proc/<pid>/stat`** (campos 10 e 12), **não** em `status`. E **`VmPeak` é pico de memória virtual** — o pico de RSS é `VmHWM`. Um `grep` pelo campo errado retorna vazio, e vazio se lê como zero.
+- **`AlwaysPreTouch` antecipa minor faults, não protege de swap.** O ganho é previsibilidade — custo concentrado no startup em vez de difuso na operação. Contra swap: dimensionamento e `vm.swappiness`.
+- **Swap e GC coletor são incompatíveis por construção:** a heurística de página fria do kernel erra sistematicamente contra um coletor que percorre o heap periodicamente.
+- **O custo de um major fault é o da mídia:** ~50–200 µs em NVMe, ~5–10 ms em HDD. Usar o número da era do disco rotacional para estimar em NVMe leva a descartar a hipótese certa.
+- **Existem dois OOM killers com correções diferentes.** O global responde a `oom_score_adj`; o de cgroup — que é o caso do `OOMKilled` em Kubernetes — não. E em Kubernetes o kubelet já define `oom_score_adj` pela classe de QoS.
+- **`-Xmx` é uma parcela do consumo.** Metaspace, code cache, stacks, buffers diretos e estruturas do GC ficam fora dele, e o único número confiável é o medido com NMT sob a sua carga.
+- **Throttling de cgroup infla pausas de GC sem deixar rastro no GC log.** A métrica é `nr_throttled / nr_periods`, e aumentar a quota é a terceira melhor resposta — antes dela vêm dimensionar `ParallelGCThreads` e ampliar o período.
+- **"Desabilite THP" é conselho datado.** O problema é `defrag=always` com compactação síncrona; a combinação recomendada para heaps grandes é `madvise` + `-XX:+UseTransparentHugePages`, e `never` precisa ser uma decisão medida.
+- **`-XX:+UseNUMA` só é implementado por Parallel GC e G1** (JEP 345, JDK 14, Linux). Com ZGC ou Shenandoah, a flag é aceita e não faz o que se espera.
+- **DRAM local custa ~80–100 ns e remota ~150–300 ns** — fator de 2 a 3×. Os ~10 ns que às vezes se citam são latência de cache, não de memória.
+- **O CFS foi substituído pelo EEVDF no kernel 6.6.** O modelo de `vruntime` continua útil; os sysctls de latência, não.
+- **PSI (`/proc/pressure/*`) é o sinal mais antecipado disponível** e o menos usado: mede diretamente o tempo parado por falta de memória, CPU ou I/O.
+- **Em incidente de "morreu sem log", a primeira pergunta é o exit code.** 137 significa `SIGKILL`, e nenhum log de aplicação vai existir — por definição.
 
 ---
 
 ## 14. Próximo Módulo
 
-Este módulo cobriu a camada de OS que sustenta a JVM: gerenciamento de memória virtual, scheduler CFS, cgroups, OOM Killer, THP, ulimits, e NUMA. Você agora sabe diagnosticar causas de problema que são invisíveis para JFR, flame graphs, e GC logs — porque acontecem no kernel, não no código Java.
+### Conexão com o Módulo 1.7.2
 
-O **Módulo 1.7.2 — Hardware Awareness para JVM Engineers** sobe um nível na hierarquia de abstração — não mais o kernel, mas o silício. Você aprenderá como a hierarquia de cache (L1/L2/L3/RAM), cache line size (64 bytes), NUMA topology, e branch prediction afetam o desempenho de código Java de formas que o JIT não pode compensar. Conceitos como false sharing (dois campos em uma cache line compartilhada causando invalidações desnecessárias) e data locality (acessar arrays sequencialmente vs. linked lists aleatórias) transformam como você escreve código de alta performance — e como você lê um flame graph de cache-misses gerado pelo async-profiler.
+Este módulo tratou da camada do kernel: memória virtual, escalonamento, cgroups, OOM killer, páginas. O **Módulo 1.7.2 — Hardware Awareness: CPU Caches, NUMA e False Sharing** desce mais um degrau, para onde não há mais software entre você e o silício.
+
+A conexão é direta: aqui você viu que uma página de 2 MB reduz a pressão sobre a TLB; lá você verá o que é a TLB, o que é uma linha de cache de 64 bytes, e por que dois campos vizinhos em um objeto Java podem custar cem vezes mais caro do que campos distantes — sem que haja bug, lock ou contenção lógica.
+
+### O que você aprenderá
+
+- A hierarquia de memória com números: L1, L2, L3, DRAM local e remota — e por que a coluna de ciclos precisa ser calculada, não copiada.
+- Linha de cache, protocolo MESI e false sharing: o custo de compartilhar 64 bytes involuntariamente.
+- Layout de objeto no HotSpot de verdade — inclusive o header compacto de 8 bytes do JEP 519, product no JDK 25.
+- `@Contended`, `LongAdder` e padding manual: quando cada um se aplica e o que custam.
+- Por que raciocinar sobre endereços absolutos em Java é uma armadilha — o GC move os objetos.
+
+### Evolução de conhecimento
+
+**Tabela 1.7.1-8 — Do kernel ao silício**
+
+| Conceito em 1.7.1 | Como evolui em 1.7.2 |
+|---|---|
+| Huge pages reduzem pressão de TLB | O que é a TLB, quantas entradas tem, e como medir os misses |
+| Latência NUMA local × remota | A hierarquia completa, do registrador à memória remota |
+| Página de 4 KB como unidade do kernel | Linha de cache de 64 bytes como unidade do hardware |
+| Threads competindo por CPU | Núcleos competindo pela mesma linha de cache |
+| `perf stat` para page faults | `perf stat` para cache misses e branch misses |
 
 ---
 
-*Fontes canônicas:*
+### Leitura adicional canônica
 
-| Fonte | Por que ler |
-|---|---|
-| Brendan Gregg — *Systems Performance* (2ª ed., 2020) | O livro definitivo sobre performance de sistemas Linux |
-| Brendan Gregg — linux perf examples (brendangregg.com) | Receitas práticas de diagnóstico com perf |
-| Mel Gorman — *Understanding the Linux Virtual Memory Manager* | Teoria completa de gerenciamento de memória Linux |
-| Red Hat — "Best Practices for Java Memory in Containers" | Guia prático de sizing para containers JVM |
-| `man 5 proc` | Documentação completa do /proc filesystem |
-| Kernel docs — cgroups v2 | Especificação de resource management em containers |
+| Fonte | Tipo | Por que ler |
+|---|---|---|
+| Brendan Gregg — *Systems Performance* (2ª ed., 2020) | Livro | A referência da área. O método USE, a análise de memória virtual e o capítulo de containers cobrem quase tudo deste módulo com mais profundidade. |
+| [Brendan Gregg — Linux Performance (perf, eBPF, ferramentas)](https://www.brendangregg.com/linuxperf.html) | Site | Receitas práticas e o mapa de qual ferramenta observa qual subsistema. |
+| [`man 5 proc`](https://www.man7.org/linux/man-pages/man5/proc.5.html) — e as páginas `proc_pid_status(5)` e `proc_pid_stat(5)` | Manual | A fonte normativa de cada campo. É o que impede o erro de procurar `majflt` no arquivo errado. |
+| [Kernel docs — Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) | Documentação | Semântica exata de `cpu.max`, `memory.max`, `memory.events` e das chaves de `cpu.stat`. |
+| [Kernel docs — PSI (Pressure Stall Information)](https://docs.kernel.org/accounting/psi.html) | Documentação | O sinal mais antecipado de saturação, e como interpretar `some` versus `full`. |
+| [Aleksey Shipilëv — *JVM Anatomy Quark #2: Transparent Huge Pages*](https://shipilev.net/jvm/anatomy-quarks/2-transparent-huge-pages/) | Blog | A análise que sustenta a Tabela 1.7.1-7, com medições e a distinção entre os modos. |
+| [Stefan Johansson — "Large pages and Java"](https://kstefanj.github.io/2021/05/19/large-pages-and-java.html) | Blog | THP e hugetlb do ponto de vista de quem trabalha no GC do HotSpot, com as flags e como confirmar que surtiram efeito. |
+| [JEP 345 — NUMA-Aware Memory Allocation for G1](https://openjdk.org/jeps/345) | JEP | O escopo real do `-XX:+UseNUMA`: quais coletores, qual plataforma, e o que ele de fato faz. |
+| [Kernel docs — EEVDF Scheduler](https://docs.kernel.org/scheduler/sched-eevdf.html) | Documentação | O escalonador que substituiu o CFS no 6.6, e o que aconteceu com os tunables clássicos. |
